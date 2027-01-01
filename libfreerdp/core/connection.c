@@ -1944,11 +1944,17 @@ BOOL rdp_server_accept_mcs_connect_initial(rdpRdp* rdp, wStream* s)
 
 	WINPR_ASSERT(rdp_is_reached_state(rdp, CONNECTION_STATE_MCS_CREATE_REQUEST));
 	if (!mcs_recv_connect_initial(mcs, s))
+	{
+		WLog_ERR(TAG, "MCS client connect initial parsing failed");
 		return FALSE;
+	}
 	WINPR_ASSERT(rdp->settings);
 
 	if (!mcs_server_apply_to_settings(mcs, rdp->settings))
+	{
+		WLog_ERR(TAG, "MCS channel settings application failed");
 		return FALSE;
+	}
 
 	WLog_DBG(TAG, "Accepted client: %s", rdp->settings->ClientHostname);
 	WLog_DBG(TAG, "Accepted channels:");
@@ -1972,13 +1978,25 @@ BOOL rdp_server_accept_mcs_connect_initial(rdpRdp* rdp, wStream* s)
 	}
 
 	if (!rdp_server_transition_to_state(rdp, CONNECTION_STATE_MCS_CREATE_RESPONSE))
+	{
+		WLog_ERR(TAG, "MCS response state transition failed");
 		return FALSE;
+	}
 	if (!rdp_update_encryption_level(rdp->settings))
+	{
+		WLog_ERR(TAG, "MCS encryption level selection failed");
 		return FALSE;
+	}
 	if (!mcs_send_connect_response(mcs))
+	{
+		WLog_ERR(TAG, "MCS connect response transmission failed");
 		return FALSE;
+	}
 	if (!rdp_server_transition_to_state(rdp, CONNECTION_STATE_MCS_ERECT_DOMAIN))
+	{
+		WLog_ERR(TAG, "MCS erect domain state transition failed");
 		return FALSE;
+	}
 
 	return TRUE;
 }

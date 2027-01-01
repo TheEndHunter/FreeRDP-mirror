@@ -379,10 +379,11 @@ static UINT gfxredir_server_packet_send(GfxRedirServerContext* context, wStream*
 		goto out;
 	}
 
-	if (written < Stream_GetPosition(s))
+	if (written != Stream_GetPosition(s))
 	{
-		WLog_WARN(TAG, "Unexpected bytes written: %" PRIu32 "/%" PRIuz "", written,
-		          Stream_GetPosition(s));
+		WLog_ERR(TAG, "Unexpected bytes written: %" PRIu32 "/%" PRIuz "", written,
+		         Stream_GetPosition(s));
+		goto out;
 	}
 
 	ret = CHANNEL_RC_OK;

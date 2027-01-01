@@ -16,6 +16,10 @@
  */
 
 #include <stdio.h>
+#if defined(__linux__)
+#include <sys/socket.h>
+#endif
+#include <winpr/wlog.h>
 
 #include <winpr/winsock.h>
 
@@ -51,6 +55,24 @@ static SOCKET tcp_listener(UINT16* port)
 	return fd;
 }
 
+static BOOL test_local_socket_options(const rdpSettings* settings)
+{
+#if defined(__linux__)
+	int pair[2] = { -1, -1 };
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0)
+		return FALSE;
+
+	const BOOL ok = freerdp_tcp_set_nodelay(WLog_Get("TestTcp"), WLOG_ERROR, pair[0]) &&
+	                freerdp_tcp_set_keep_alive_mode(settings, pair[0]);
+	closesocket(pair[0]);
+	closesocket(pair[1]);
+	return ok;
+#else
+	WINPR_UNUSED(settings);
+	return TRUE;
+#endif
+}
+
 static BOOL test_target_address_zero_port(void)
 {
 	BOOL rc = FALSE;
@@ -75,6 +97,9 @@ static BOOL test_target_address_zero_port(void)
 		(void)fprintf(stderr, "failed to create a client context\n");
 		goto out;
 	}
+
+	if (!test_local_socket_options(context->settings))
+		goto out;
 
 	if (!freerdp_settings_set_bool(context->settings, FreeRDP_RemoteAssistanceMode, TRUE))
 		goto out;

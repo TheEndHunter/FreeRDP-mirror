@@ -19,6 +19,7 @@ if(BUILD_TESTING_INTERNAL)
     TestServerChannels.c
     TestDisconnect.c
     TestMcs.c
+    TestWslgProtocol.c
     TestHttpCookies.c
     TestHttpResponse.c
     TestLicenseServer.c

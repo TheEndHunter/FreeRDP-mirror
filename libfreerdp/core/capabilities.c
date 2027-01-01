@@ -1538,7 +1538,7 @@ static BOOL rdp_read_input_capability_set(wLog* log, wStream* s, rdpSettings* se
  * msdn{cc240563}
  */
 WINPR_ATTR_NODISCARD
-static BOOL rdp_write_input_capability_set(wLog* log, wStream* s, const rdpSettings* settings)
+BOOL rdp_write_input_capability_set(wLog* log, wStream* s, const rdpSettings* settings)
 {
 	WINPR_ASSERT(settings);
 	if (!Stream_EnsureRemainingCapacity(s, 128))
@@ -1568,13 +1568,15 @@ static BOOL rdp_write_input_capability_set(wLog* log, wStream* s, const rdpSetti
 	if (settings->HasExtendedMouseEvent)
 		inputFlags |= INPUT_FLAG_MOUSEX;
 
-	Stream_Write_UINT16(s, inputFlags);                    /* inputFlags (2 bytes) */
-	Stream_Write_UINT16(s, 0);                             /* pad2OctetsA (2 bytes) */
-	Stream_Write_UINT32(s, settings->KeyboardLayout);      /* keyboardLayout (4 bytes) */
-	Stream_Write_UINT32(s, settings->KeyboardType);        /* keyboardType (4 bytes) */
-	Stream_Write_UINT32(s, settings->KeyboardSubType);     /* keyboardSubType (4 bytes) */
-	Stream_Write_UINT32(s, settings->KeyboardFunctionKey); /* keyboardFunctionKeys (4 bytes) */
-	Stream_Zero(s, 64);                                    /* imeFileName (64 bytes) */
+	/* [MS-RDPBCGR] 2.2.7.1.6: server-to-client keyboard metadata is zero. */
+	const BOOL serverMode = freerdp_settings_get_bool(settings, FreeRDP_ServerMode);
+	Stream_Write_UINT16(s, inputFlags);
+	Stream_Write_UINT16(s, 0);
+	Stream_Write_UINT32(s, serverMode ? 0 : settings->KeyboardLayout);
+	Stream_Write_UINT32(s, serverMode ? 0 : settings->KeyboardType);
+	Stream_Write_UINT32(s, serverMode ? 0 : settings->KeyboardSubType);
+	Stream_Write_UINT32(s, serverMode ? 0 : settings->KeyboardFunctionKey);
+	Stream_Zero(s, 64); /* imeFileName */
 	return rdp_capability_set_finish(s, header, CAPSET_TYPE_INPUT);
 }
 

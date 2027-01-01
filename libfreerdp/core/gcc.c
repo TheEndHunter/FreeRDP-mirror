@@ -573,7 +573,10 @@ BOOL gcc_write_conference_create_response(wStream* s, wStream* userData)
 
 static BOOL gcc_read_client_unused1_data(wStream* s)
 {
-	return Stream_SafeSeek(s, 2);
+	/* CS_UNUSED1 is ignored, including any trailing padding. */
+	if (Stream_GetRemainingLength(s) < 2)
+		return FALSE;
+	return Stream_SafeSeek(s, Stream_GetRemainingLength(s));
 }
 
 BOOL gcc_read_client_data_blocks(wStream* s, rdpMcs* mcs, UINT16 length)
@@ -589,8 +592,18 @@ BOOL gcc_read_client_data_blocks(wStream* s, rdpMcs* mcs, UINT16 length)
 		UINT16 type = 0;
 		UINT16 blockLength = 0;
 
-		if (!gcc_read_user_data_header(mcs->log, s, &type, &blockLength))
+		if (length < 4 || !gcc_read_user_data_header(mcs->log, s, &type, &blockLength))
 			return FALSE;
+
+		if (blockLength > length)
+		{
+			char buffer[128] = WINPR_C_ARRAY_INIT;
+			WLog_Print(mcs->log, WLOG_ERROR,
+			           "Error parsing GCC client data block %s: got blockLength 0x%04" PRIx16
+			           ", but only 0x%04" PRIx16 "remaining",
+			           gcc_block_type_string(type, buffer, sizeof(buffer)), blockLength, length);
+			return FALSE;
+		}
 
 		if (!Stream_CheckAndLogRequiredLengthWLog(mcs->log, s, (size_t)(blockLength - 4)))
 			return FALSE;
@@ -664,10 +677,12 @@ BOOL gcc_read_client_data_blocks(wStream* s, rdpMcs* mcs, UINT16 length)
 				break;
 
 			default:
-				WLog_Print(mcs->log, WLOG_ERROR, "Unknown GCC client data block: 0x%04" PRIX16 "",
+				WLog_Print(mcs->log, WLOG_WARN, "Unknown GCC client data block: 0x%04" PRIX16 "",
 				           type);
 				winpr_HexLogDump(mcs->log, WLOG_TRACE, Stream_Pointer(sub),
 				                 Stream_GetRemainingLength(sub));
+				if (!Stream_SafeSeek(sub, Stream_GetRemainingLength(sub)))
+					return FALSE;
 				break;
 		}
 
@@ -682,17 +697,7 @@ BOOL gcc_read_client_data_blocks(wStream* s, rdpMcs* mcs, UINT16 length)
 			           gcc_block_type_string(type, buffer, sizeof(buffer)), total - rem, total);
 		}
 
-		if (blockLength > length)
-		{
-			char buffer[128] = WINPR_C_ARRAY_INIT;
-			WLog_Print(mcs->log, WLOG_ERROR,
-			           "Error parsing GCC client data block %s: got blockLength 0x%04" PRIx16
-			           ", but only 0x%04" PRIx16 "remaining",
-			           gcc_block_type_string(type, buffer, sizeof(buffer)), blockLength, length);
-			length = 0;
-		}
-		else
-			length -= blockLength;
+		length -= blockLength;
 	}
 
 	if (!gotMultitransport)

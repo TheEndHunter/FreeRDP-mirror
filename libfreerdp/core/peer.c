@@ -642,9 +642,15 @@ static state_run_t peer_recv_handle_licensing(freerdp_peer* client, wStream* s)
 			if (required)
 			{
 				if (!license_server_configure(rdp->license))
+				{
+					WLog_ERR(TAG, "Server licensing configuration failed");
 					ret = STATE_RUN_FAILED;
+				}
 				else if (!license_server_send_request(rdp->license))
+				{
+					WLog_ERR(TAG, "Server license request transmission failed");
 					ret = STATE_RUN_FAILED;
+				}
 				else
 					ret = STATE_RUN_SUCCESS;
 			}
@@ -652,6 +658,8 @@ static state_run_t peer_recv_handle_licensing(freerdp_peer* client, wStream* s)
 			{
 				if (license_send_valid_client_error_packet(rdp))
 					ret = STATE_RUN_CONTINUE; /* Rerun in next state, might be capabilities */
+				else
+					WLog_ERR(TAG, "Server valid-client licensing response failed");
 			}
 		}
 		break;
@@ -659,6 +667,7 @@ static state_run_t peer_recv_handle_licensing(freerdp_peer* client, wStream* s)
 			ret = STATE_RUN_CONTINUE; /* Licensing completed, continue in next state */
 			break;
 		case LICENSE_STATE_ABORTED:
+			WLog_ERR(TAG, "Server licensing state aborted");
 			ret = STATE_RUN_FAILED;
 			break;
 		default:

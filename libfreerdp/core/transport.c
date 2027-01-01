@@ -1661,7 +1661,8 @@ int transport_check_fds(rdpTransport* transport)
 		freerdp_set_last_error_if_not(context, FREERDP_ERROR_CONNECT_TRANSPORT_FAILED);
 		/* set by a failed write; the next connection must not find it set */
 		transport->haveMoreBytesToRead = FALSE;
-		(void)ResetEvent(transport->rereadEvent);
+		if (!ResetEvent(transport->rereadEvent))
+			WLog_Print(transport->log, WLOG_ERROR, "Failed to reset transport reread event");
 		return -1;
 	}
 
@@ -1682,7 +1683,8 @@ int transport_check_fds(rdpTransport* transport)
 		if (transport->haveMoreBytesToRead)
 		{
 			transport->haveMoreBytesToRead = FALSE;
-			(void)ResetEvent(transport->rereadEvent);
+			if (!ResetEvent(transport->rereadEvent))
+			WLog_Print(transport->log, WLOG_ERROR, "Failed to reset transport reread event");
 		}
 		return status;
 	}

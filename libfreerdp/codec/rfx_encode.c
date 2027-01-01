@@ -18,16 +18,13 @@
  * limitations under the License.
  */
 
-#ifdef HAVE_CONFIG_H
-#include "config.h"
-#endif
+#include <freerdp/config.h>
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <winpr/crt.h>
-#include <winpr/collections.h>
 
 #include <freerdp/primitives.h>
 
@@ -39,30 +36,27 @@
 
 #include "rfx_encode.h"
 
-#define MINMAX(_v, _l, _h) ((_v) < (_l) ? (_l) : ((_v) > (_h) ? (_h) : (_v)))
-
-static void rfx_encode_format_rgb(const BYTE* rgb_data, int width, int height, int rowstride,
-                                  UINT32 pixel_format, const BYTE* palette, INT16* r_buf,
-                                  INT16* g_buf, INT16* b_buf)
+WINPR_ATTR_NODISCARD
+static BOOL rfx_encode_format_rgb(const BYTE* WINPR_RESTRICT rgb_data, uint32_t width,
+                                  uint32_t height, uint32_t rowstride, UINT32 pixel_format,
+                                  const BYTE* WINPR_RESTRICT palette, INT16* WINPR_RESTRICT r_buf,
+                                  INT16* WINPR_RESTRICT g_buf, INT16* WINPR_RESTRICT b_buf)
 {
-	int x, y;
-	int x_exceed;
-	int y_exceed;
-	const BYTE* src;
-	INT16 r, g, b;
-	INT16 *r_last, *g_last, *b_last;
-	x_exceed = 64 - width;
-	y_exceed = 64 - height;
+	uint32_t x_exceed = 64 - MIN(64, width);
+	uint32_t y_exceed = 64 - MIN(64, height);
 
-	for (y = 0; y < height; y++)
+	if ((width == 0) || (height == 0))
+		return TRUE;
+
+	for (uint32_t y = 0; y < height; y++)
 	{
-		src = rgb_data + y * rowstride;
+		const BYTE* src = &rgb_data[1ULL * y * rowstride];
 
 		switch (pixel_format)
 		{
 			case PIXEL_FORMAT_BGRX32:
 			case PIXEL_FORMAT_BGRA32:
-				for (x = 0; x < width; x++)
+				for (uint32_t x = 0; x < width; x++)
 				{
 					*b_buf++ = (INT16)(*src++);
 					*g_buf++ = (INT16)(*src++);
@@ -74,7 +68,7 @@ static void rfx_encode_format_rgb(const BYTE* rgb_data, int width, int height, i
 
 			case PIXEL_FORMAT_XBGR32:
 			case PIXEL_FORMAT_ABGR32:
-				for (x = 0; x < width; x++)
+				for (size_t x = 0; x < width; x++)
 				{
 					src++;
 					*b_buf++ = (INT16)(*src++);
@@ -86,7 +80,7 @@ static void rfx_encode_format_rgb(const BYTE* rgb_data, int width, int height, i
 
 			case PIXEL_FORMAT_RGBX32:
 			case PIXEL_FORMAT_RGBA32:
-				for (x = 0; x < width; x++)
+				for (size_t x = 0; x < width; x++)
 				{
 					*r_buf++ = (INT16)(*src++);
 					*g_buf++ = (INT16)(*src++);
@@ -98,7 +92,7 @@ static void rfx_encode_format_rgb(const BYTE* rgb_data, int width, int height, i
 
 			case PIXEL_FORMAT_XRGB32:
 			case PIXEL_FORMAT_ARGB32:
-				for (x = 0; x < width; x++)
+				for (size_t x = 0; x < width; x++)
 				{
 					src++;
 					*r_buf++ = (INT16)(*src++);
@@ -109,7 +103,7 @@ static void rfx_encode_format_rgb(const BYTE* rgb_data, int width, int height, i
 				break;
 
 			case PIXEL_FORMAT_BGR24:
-				for (x = 0; x < width; x++)
+				for (size_t x = 0; x < width; x++)
 				{
 					*b_buf++ = (INT16)(*src++);
 					*g_buf++ = (INT16)(*src++);
@@ -119,7 +113,7 @@ static void rfx_encode_format_rgb(const BYTE* rgb_data, int width, int height, i
 				break;
 
 			case PIXEL_FORMAT_RGB24:
-				for (x = 0; x < width; x++)
+				for (size_t x = 0; x < width; x++)
 				{
 					*r_buf++ = (INT16)(*src++);
 					*g_buf++ = (INT16)(*src++);
@@ -129,7 +123,7 @@ static void rfx_encode_format_rgb(const BYTE* rgb_data, int width, int height, i
 				break;
 
 			case PIXEL_FORMAT_BGR16:
-				for (x = 0; x < width; x++)
+				for (size_t x = 0; x < width; x++)
 				{
 					*b_buf++ = (INT16)(((*(src + 1)) & 0xF8) | ((*(src + 1)) >> 5));
 					*g_buf++ = (INT16)((((*(src + 1)) & 0x07) << 5) | (((*src) & 0xE0) >> 3));
@@ -140,7 +134,7 @@ static void rfx_encode_format_rgb(const BYTE* rgb_data, int width, int height, i
 				break;
 
 			case PIXEL_FORMAT_RGB16:
-				for (x = 0; x < width; x++)
+				for (size_t x = 0; x < width; x++)
 				{
 					*r_buf++ = (INT16)(((*(src + 1)) & 0xF8) | ((*(src + 1)) >> 5));
 					*g_buf++ = (INT16)((((*(src + 1)) & 0x07) << 5) | (((*src) & 0xE0) >> 3));
@@ -152,13 +146,12 @@ static void rfx_encode_format_rgb(const BYTE* rgb_data, int width, int height, i
 
 			case PIXEL_FORMAT_RGB8:
 				if (!palette)
-					break;
+					return FALSE;
 
-				for (x = 0; x < width; x++)
+				for (size_t x = 0; x < width; x++)
 				{
-					int shift;
-					BYTE idx;
-					shift = (7 - (x % 8));
+					BYTE idx = 0;
+					const size_t shift = (7 - (x % 8));
 					idx = ((*src) >> shift) & 1;
 					idx |= (((*(src + 1)) >> shift) & 1) << 1;
 					idx |= (((*(src + 2)) >> shift) & 1) << 2;
@@ -176,9 +169,9 @@ static void rfx_encode_format_rgb(const BYTE* rgb_data, int width, int height, i
 
 			case PIXEL_FORMAT_A4:
 				if (!palette)
-					break;
+					return FALSE;
 
-				for (x = 0; x < width; x++)
+				for (size_t x = 0; x < width; x++)
 				{
 					int idx = (*src) * 3;
 					*r_buf++ = (INT16)palette[idx];
@@ -190,18 +183,18 @@ static void rfx_encode_format_rgb(const BYTE* rgb_data, int width, int height, i
 				break;
 
 			default:
-				break;
+				return FALSE;
 		}
 
 		/* Fill the horizontal region outside of 64x64 tile size with the right-most pixel for best
 		 * quality */
 		if (x_exceed > 0)
 		{
-			r = *(r_buf - 1);
-			g = *(g_buf - 1);
-			b = *(b_buf - 1);
+			const INT16 r = *(r_buf - 1);
+			const INT16 g = *(g_buf - 1);
+			const INT16 b = *(b_buf - 1);
 
-			for (x = 0; x < x_exceed; x++)
+			for (size_t x = 0; x < x_exceed; x++)
 			{
 				*r_buf++ = r;
 				*g_buf++ = g;
@@ -213,9 +206,9 @@ static void rfx_encode_format_rgb(const BYTE* rgb_data, int width, int height, i
 	/* Fill the vertical region outside of 64x64 tile size with the last line. */
 	if (y_exceed > 0)
 	{
-		r_last = r_buf - 64;
-		g_last = g_buf - 64;
-		b_last = b_buf - 64;
+		const INT16* r_last = r_buf - 64;
+		const INT16* g_last = g_buf - 64;
+		const INT16* b_last = b_buf - 64;
 
 		while (y_exceed > 0)
 		{
@@ -228,60 +221,87 @@ static void rfx_encode_format_rgb(const BYTE* rgb_data, int width, int height, i
 			y_exceed--;
 		}
 	}
+	return TRUE;
 }
 
 /* rfx_encode_rgb_to_ycbcr code now resides in the primitives library. */
-
-static void rfx_encode_component(RFX_CONTEXT* context, const UINT32* quantization_values,
-                                 INT16* data, BYTE* buffer, int buffer_size, int* size)
+WINPR_ATTR_NODISCARD
+static BOOL rfx_encode_component(RFX_CONTEXT* WINPR_RESTRICT context,
+                                 const UINT32* WINPR_RESTRICT quantization_values,
+                                 size_t nrQuantValues, INT16* WINPR_RESTRICT data,
+                                 BYTE* WINPR_RESTRICT buffer, uint32_t buffer_size,
+                                 uint32_t* WINPR_RESTRICT size)
 {
-	INT16* dwt_buffer;
-	dwt_buffer = BufferPool_Take(context->priv->BufferPool, -1); /* dwt_buffer */
+	BOOL res = FALSE;
+	int rc = -1;
+	DECLSPEC_ALIGN(16) INT16 dwt_buffer[64 * 64]; /* dwt_buffer */
+
 	PROFILER_ENTER(context->priv->prof_rfx_encode_component)
 	PROFILER_ENTER(context->priv->prof_rfx_dwt_2d_encode)
 	context->dwt_2d_encode(data, dwt_buffer);
 	PROFILER_EXIT(context->priv->prof_rfx_dwt_2d_encode)
 	PROFILER_ENTER(context->priv->prof_rfx_quantization_encode)
-	context->quantization_encode(data, quantization_values);
+	if (!context->quantization_encode(data, quantization_values, nrQuantValues))
+		goto fail;
 	PROFILER_EXIT(context->priv->prof_rfx_quantization_encode)
 	PROFILER_ENTER(context->priv->prof_rfx_differential_encode)
 	rfx_differential_encode(data + 4032, 64);
 	PROFILER_EXIT(context->priv->prof_rfx_differential_encode)
 	PROFILER_ENTER(context->priv->prof_rfx_rlgr_encode)
-	*size = context->rlgr_encode(context->mode, data, 4096, buffer, buffer_size);
+	rc = context->rlgr_encode(context->mode, data, 4096, buffer, buffer_size);
+	if (rc < 0)
+		goto fail;
+
 	PROFILER_EXIT(context->priv->prof_rfx_rlgr_encode)
 	PROFILER_EXIT(context->priv->prof_rfx_encode_component)
-	BufferPool_Return(context->priv->BufferPool, dwt_buffer);
+
+	res = TRUE;
+
+fail:
+	*size = WINPR_ASSERTING_INT_CAST(uint32_t, rc);
+	return res;
 }
 
-void rfx_encode_rgb(RFX_CONTEXT* context, RFX_TILE* tile)
+BOOL rfx_encode_rgb(RFX_CONTEXT* WINPR_RESTRICT context, RFX_TILE* WINPR_RESTRICT tile)
 {
-	BYTE* pBuffer;
-	INT16* pSrcDst[3];
-	int YLen, CbLen, CrLen;
-	UINT32 *YQuant, *CbQuant, *CrQuant;
+	BOOL rc = FALSE;
+	union
+	{
+		const INT16** cpv;
+		INT16** pv;
+	} cnv;
+	INT16* pSrcDst[3] = WINPR_C_ARRAY_INIT;
+	uint32_t CbLen = 0;
+	uint32_t CrLen = 0;
 	primitives_t* prims = primitives_get();
 	static const prim_size_t roi_64x64 = { 64, 64 };
 
-	if (!(pBuffer = (BYTE*)BufferPool_Take(context->priv->BufferPool, -1)))
-		return;
+	DECLSPEC_ALIGN(16) BYTE pBuffer[(8192 + 32) * 3];
 
-	YLen = CbLen = CrLen = 0;
-	YQuant = context->quants + (tile->quantIdxY * 10);
-	CbQuant = context->quants + (tile->quantIdxCb * 10);
-	CrQuant = context->quants + (tile->quantIdxCr * 10);
-	pSrcDst[0] = (INT16*)((BYTE*)(&pBuffer[((8192 + 32) * 0) + 16])); /* y_r_buffer */
-	pSrcDst[1] = (INT16*)((BYTE*)(&pBuffer[((8192 + 32) * 1) + 16])); /* cb_g_buffer */
-	pSrcDst[2] = (INT16*)((BYTE*)(&pBuffer[((8192 + 32) * 2) + 16])); /* cr_b_buffer */
+	uint32_t YLen = CbLen = CrLen = 0;
+	UINT32* YQuant = context->quants + (NR_QUANT_VALUES * tile->quantIdxY);
+	UINT32* CbQuant = context->quants + (NR_QUANT_VALUES * tile->quantIdxCb);
+	UINT32* CrQuant = context->quants + (NR_QUANT_VALUES * tile->quantIdxCr);
+	pSrcDst[0] = WINPR_PACKED_ALIGN_CAST(
+	    INT16*, ((&pBuffer[((8192ULL + 32ULL) * 0ULL) + 16ULL]))); /* y_r_buffer */
+	pSrcDst[1] = WINPR_PACKED_ALIGN_CAST(
+	    INT16*, ((&pBuffer[((8192ULL + 32ULL) * 1ULL) + 16ULL]))); /* cb_g_buffer */
+	pSrcDst[2] = WINPR_PACKED_ALIGN_CAST(
+	    INT16*, ((&pBuffer[((8192ULL + 32ULL) * 2ULL) + 16ULL]))); /* cr_b_buffer */
 	PROFILER_ENTER(context->priv->prof_rfx_encode_rgb)
 	PROFILER_ENTER(context->priv->prof_rfx_encode_format_rgb)
-	rfx_encode_format_rgb(tile->data, tile->width, tile->height, tile->scanline,
-	                      context->pixel_format, context->palette, pSrcDst[0], pSrcDst[1],
-	                      pSrcDst[2]);
+	if (!rfx_encode_format_rgb(tile->data, tile->width, tile->height, tile->scanline,
+	                           context->pixel_format, context->palette, pSrcDst[0], pSrcDst[1],
+	                           pSrcDst[2]))
+		goto fail;
 	PROFILER_EXIT(context->priv->prof_rfx_encode_format_rgb)
 	PROFILER_ENTER(context->priv->prof_rfx_rgb_to_ycbcr)
-	prims->RGBToYCbCr_16s16s_P3P3((const INT16**)pSrcDst, 64 * sizeof(INT16), pSrcDst,
-	                              64 * sizeof(INT16), &roi_64x64);
+
+	cnv.pv = pSrcDst;
+	if (prims->RGBToYCbCr_16s16s_P3P3(cnv.cpv, 64 * sizeof(INT16), pSrcDst, 64 * sizeof(INT16),
+	                                  &roi_64x64) != PRIMITIVES_SUCCESS)
+		goto fail;
+
 	PROFILER_EXIT(context->priv->prof_rfx_rgb_to_ycbcr)
 	/**
 	 * We need to clear the buffers as the RLGR encoder expects it to be initialized to zero.
@@ -290,12 +310,22 @@ void rfx_encode_rgb(RFX_CONTEXT* context, RFX_TILE* tile)
 	ZeroMemory(tile->YData, 4096);
 	ZeroMemory(tile->CbData, 4096);
 	ZeroMemory(tile->CrData, 4096);
-	rfx_encode_component(context, YQuant, pSrcDst[0], tile->YData, 4096, &YLen);
-	rfx_encode_component(context, CbQuant, pSrcDst[1], tile->CbData, 4096, &CbLen);
-	rfx_encode_component(context, CrQuant, pSrcDst[2], tile->CrData, 4096, &CrLen);
-	tile->YLen = (UINT16)YLen;
-	tile->CbLen = (UINT16)CbLen;
-	tile->CrLen = (UINT16)CrLen;
+	if (!rfx_encode_component(context, YQuant, NR_QUANT_VALUES, pSrcDst[0], tile->YData, 4096,
+	                          &YLen))
+		goto fail;
+	if (!rfx_encode_component(context, CbQuant, NR_QUANT_VALUES, pSrcDst[1], tile->CbData, 4096,
+	                          &CbLen))
+		goto fail;
+	if (!rfx_encode_component(context, CrQuant, NR_QUANT_VALUES, pSrcDst[2], tile->CrData, 4096,
+	                          &CrLen))
+		goto fail;
+	tile->YLen = WINPR_ASSERTING_INT_CAST(UINT16, YLen);
+	tile->CbLen = WINPR_ASSERTING_INT_CAST(UINT16, CbLen);
+	tile->CrLen = WINPR_ASSERTING_INT_CAST(UINT16, CrLen);
+
+	rc = TRUE;
+
+fail:
 	PROFILER_EXIT(context->priv->prof_rfx_encode_rgb)
-	BufferPool_Return(context->priv->BufferPool, pBuffer);
+	return rc;
 }

@@ -26,8 +26,14 @@
 #include <wayland-client.h>
 #include <stdbool.h>
 
-#if __GNUC__ >= 4
+#if defined(__GNUC__) && (__GNUC__ >= 4)
+#if defined(__cplusplus) && (__cplusplus >= 201703L)
+#define UWAC_API [[gnu::visibility("default")]]
+#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 202311L)
+#define UWAC_API [[gnu::visibility("default")]]
+#else
 #define UWAC_API __attribute__((visibility("default")))
+#endif
 #else
 #define UWAC_API
 #endif
@@ -93,6 +99,7 @@ enum
 	UWAC_EVENT_POINTER_BUTTONS,
 	UWAC_EVENT_POINTER_AXIS,
 	UWAC_EVENT_KEYBOARD_ENTER,
+	UWAC_EVENT_KEYBOARD_MODIFIERS,
 	UWAC_EVENT_KEY,
 	UWAC_EVENT_TOUCH_FRAME_BEGIN,
 	UWAC_EVENT_TOUCH_UP,
@@ -106,8 +113,9 @@ enum
 	UWAC_EVENT_CLIPBOARD_SELECT,
 	UWAC_EVENT_CLIPBOARD_OFFER,
 	UWAC_EVENT_OUTPUT_GEOMETRY,
-	UWAC_EVENT_KEYBOARD_MODIFIERS,
-	UWAC_EVENT_POINTER_AXIS_DISCRETE
+	UWAC_EVENT_POINTER_AXIS_DISCRETE,
+	UWAC_EVENT_POINTER_FRAME,
+	UWAC_EVENT_POINTER_SOURCE
 };
 
 /** @brief window states */
@@ -195,6 +203,23 @@ struct uwac_pointer_axis_event
 };
 typedef struct uwac_pointer_axis_event UwacPointerAxisEvent;
 
+struct uwac_pointer_frame_event
+{
+	int type;
+	UwacWindow* window;
+	UwacSeat* seat;
+};
+typedef struct uwac_pointer_frame_event UwacPointerFrameEvent;
+
+struct uwac_pointer_source_event
+{
+	int type;
+	UwacWindow* window;
+	UwacSeat* seat;
+	enum wl_pointer_axis_source axis_source;
+};
+typedef struct uwac_pointer_source_event UwacPointerSourceEvent;
+
 struct uwac_touch_frame_event
 {
 	int type;
@@ -242,6 +267,7 @@ struct uwac_key_event
 	uint32_t raw_key;
 	uint32_t sym;
 	bool pressed;
+	bool repeated;
 };
 typedef struct uwac_key_event UwacKeyEvent;
 
@@ -275,8 +301,8 @@ struct uwac_output_geometry_event
 };
 typedef struct uwac_output_geometry_event UwacOutputGeometryEvent;
 
-/** @brief */
-union uwac_event {
+union uwac_event
+{
 	int type;
 	UwacOutputNewEvent output_new;
 	UwacOutputGeometryEvent output_geometry;
@@ -286,6 +312,8 @@ union uwac_event {
 	UwacPointerMotionEvent mouse_motion;
 	UwacPointerButtonEvent mouse_button;
 	UwacPointerAxisEvent mouse_axis;
+	UwacPointerFrameEvent mouse_frame;
+	UwacPointerSourceEvent mouse_source;
 	UwacKeyboardEnterLeaveEvent keyboard_enter_leave;
 	UwacKeyboardModifiersEvent keyboard_modifiers;
 	UwacClipboardEvent clipboard;
@@ -316,12 +344,12 @@ extern "C"
 	 *	handler is supposed to answer if the execution can continue. I can also be used
 	 *	to log things.
 	 *
-	 * @param handler
+	 * @param handler the error handling function to install
 	 */
 	UWAC_API void UwacInstallErrorHandler(UwacErrorHandler handler);
 
 	/**
-	 *	Opens the corresponding wayland display, using NULL you will open the default
+	 *	Opens the corresponding wayland display, using nullptr you will open the default
 	 *	display.
 	 *
 	 * @param name the name of the display to open
@@ -408,10 +436,19 @@ extern "C"
 	 *
 	 * @param display the display to query
 	 * @param index index of the output
-	 * @return the given UwacOutput, NULL if something failed (so you should query
+	 * @return the given UwacOutput, nullptr if something failed (so you should query
 	 *UwacDisplayGetLastError() to have the reason)
 	 */
 	UWAC_API const UwacOutput* UwacDisplayGetOutput(UwacDisplay* display, int index);
+
+	/**
+	 * Checks whether the compositor advertises the linux-dmabuf protocol.
+	 *
+	 * @param display the display to query
+	 * @return true if linux-dmabuf is available
+	 * @since version 3.33.0
+	 */
+	UWAC_API bool UwacDisplayHasLinuxDmabuf(const UwacDisplay* display);
 
 	/**
 	 * retrieve the resolution of a given UwacOutput
@@ -436,9 +473,9 @@ extern "C"
 	 *
 	 * @param display the display to attach the window to
 	 * @param width the width of the window
-	 * @param height the heigh of the window
+	 * @param height the height of the window
 	 * @param format format to use for the SHM surface
-	 * @return the created UwacWindow, NULL if something failed (use UwacDisplayGetLastError() to
+	 * @return the created UwacWindow, nullptr if something failed (use UwacDisplayGetLastError() to
 	 *know more about this)
 	 */
 	UWAC_API UwacWindow* UwacCreateWindowShm(UwacDisplay* display, uint32_t width, uint32_t height,
@@ -456,10 +493,10 @@ extern "C"
 	 *	Sets the region that should be considered opaque to the compositor.
 	 *
 	 * @param window the UwacWindow
-	 * @param x
-	 * @param y
-	 * @param width
-	 * @param height
+	 * @param x The horizontal coordinate in pixels
+	 * @param y The vertical coordinate in pixels
+	 * @param width The width of the region
+	 * @param height The height of the region
 	 * @return UWAC_SUCCESS on success, an error otherwise
 	 */
 	UWAC_API UwacReturnCode UwacWindowSetOpaqueRegion(UwacWindow* window, uint32_t x, uint32_t y,
@@ -469,11 +506,11 @@ extern "C"
 	 *	Sets the region of the window that can trigger input events
 	 *
 	 * @param window the UwacWindow
-	 * @param x
-	 * @param y
-	 * @param width
-	 * @param height
-	 * @return
+	 * @param x The horizontal coordinate in pixels
+	 * @param y The vertical coordinate in pixels
+	 * @param width The width of the region
+	 * @param height The height of the region
+	 * @return UWAC_SUCCESS on success, an error otherwise
 	 */
 	UWAC_API UwacReturnCode UwacWindowSetInputRegion(UwacWindow* window, uint32_t x, uint32_t y,
 	                                                 uint32_t width, uint32_t height);
@@ -551,10 +588,18 @@ extern "C"
 	UWAC_API void UwacWindowSetTitle(UwacWindow* window, const char* name);
 
 	/**
+	 *	Sets the app id of the UwacWindow
 	 *
-	 * @param display
-	 * @param timeout
-	 * @return
+	 * @param window the UwacWindow
+	 * @param app_id app id
+	 */
+	UWAC_API void UwacWindowSetAppId(UwacWindow* window, const char* app_id);
+
+	/** Dispatch the display
+	 *
+	 * @param display The display to dispatch
+	 * @param timeout The maximum time to wait in milliseconds (-1 == infinite).
+	 * @return 1 for success, 0 if display not running, -1 on failure
 	 */
 	UWAC_API int UwacDisplayDispatch(UwacDisplay* display, int timeout);
 
@@ -613,8 +658,8 @@ extern "C"
 
 	/**
 	 * @brief UwacSeatSetMouseCursor Sets the specified image as the new mouse cursor.
-	 *                               Special values: If data == NULL && lenght == 0
-	 *                               the cursor is hidden, if data == NULL && length != 0
+	 *                               Special values: If data == nullptr && length == 0
+	 *                               the cursor is hidden, if data == nullptr && length != 0
 	 *                               the default system cursor is used.
 	 *
 	 * @param seat   The UwacSeat to apply the cursor image to

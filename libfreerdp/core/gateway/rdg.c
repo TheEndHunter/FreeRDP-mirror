@@ -17,33 +17,53 @@
  * limitations under the License.
  */
 
-#ifdef HAVE_CONFIG_H
-#include "config.h"
-#endif
+#include <stdint.h>
 
-#include <assert.h>
+#include <freerdp/config.h>
+
+#include "../settings.h"
+
+#include <winpr/assert.h>
+#include <winpr/cast.h>
 
 #include <winpr/crt.h>
 #include <winpr/synch.h>
+#include <winpr/sysinfo.h>
 #include <winpr/print.h>
 #include <winpr/stream.h>
 #include <winpr/winsock.h>
+#include <winpr/cred.h>
+
+#if !defined(_WIN32)
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
 
 #include <freerdp/log.h>
 #include <freerdp/error.h>
 #include <freerdp/utils/ringbuffer.h>
+#include <freerdp/utils/smartcardlogon.h>
 
-#include "rdg.h"
+#include "rdg_private.h"
+#include "websocket.h"
+#include "../credssp_auth.h"
 #include "../proxy.h"
 #include "../rdp.h"
 #include "../../crypto/opensslcompat.h"
 #include "rpc_fault.h"
+#include "../utils.h"
 
 #define TAG FREERDP_TAG("core.gateway.rdg")
 
+#define AUTH_PKG NEGO_SSP_NAME
+
+/* Bound incremental allocations for control packet payloads as they arrive. */
+#define RDG_CONTROL_PACKET_BUFFER_INCREMENT 1024
+
 /* HTTP channel response fields present flags. */
 #define HTTP_CHANNEL_RESPONSE_FIELD_CHANNELID 0x1
-#define HTTP_CHANNEL_RESPONSE_OPTIONAL 0x2
+#define HTTP_CHANNEL_RESPONSE_FIELD_AUTHNCOOKIE 0x2
 #define HTTP_CHANNEL_RESPONSE_FIELD_UDPPORT 0x4
 
 /* HTTP extended auth. */
@@ -51,26 +71,30 @@
 #define HTTP_EXTENDED_AUTH_SC 0x1         /* Smart card authentication. */
 #define HTTP_EXTENDED_AUTH_PAA 0x02       /* Pluggable authentication. */
 #define HTTP_EXTENDED_AUTH_SSPI_NTLM 0x04 /* NTLM extended authentication. */
+#define HTTP_EXTENDED_AUTH_BEARER 0x08    /* HTTP Bearer authentication. */
 
 /* HTTP packet types. */
-#define PKT_TYPE_HANDSHAKE_REQUEST 0x1
-#define PKT_TYPE_HANDSHAKE_RESPONSE 0x2
-#define PKT_TYPE_EXTENDED_AUTH_MSG 0x3
-#define PKT_TYPE_TUNNEL_CREATE 0x4
-#define PKT_TYPE_TUNNEL_RESPONSE 0x5
-#define PKT_TYPE_TUNNEL_AUTH 0x6
-#define PKT_TYPE_TUNNEL_AUTH_RESPONSE 0x7
-#define PKT_TYPE_CHANNEL_CREATE 0x8
-#define PKT_TYPE_CHANNEL_RESPONSE 0x9
-#define PKT_TYPE_DATA 0xA
-#define PKT_TYPE_SERVICE_MESSAGE 0xB
-#define PKT_TYPE_REAUTH_MESSAGE 0xC
-#define PKT_TYPE_KEEPALIVE 0xD
-#define PKT_TYPE_CLOSE_CHANNEL 0x10
-#define PKT_TYPE_CLOSE_CHANNEL_RESPONSE 0x11
+typedef enum
+{
+	PKT_TYPE_HANDSHAKE_REQUEST = 0x1,
+	PKT_TYPE_HANDSHAKE_RESPONSE = 0x2,
+	PKT_TYPE_EXTENDED_AUTH_MSG = 0x3,
+	PKT_TYPE_TUNNEL_CREATE = 0x4,
+	PKT_TYPE_TUNNEL_RESPONSE = 0x5,
+	PKT_TYPE_TUNNEL_AUTH = 0x6,
+	PKT_TYPE_TUNNEL_AUTH_RESPONSE = 0x7,
+	PKT_TYPE_CHANNEL_CREATE = 0x8,
+	PKT_TYPE_CHANNEL_RESPONSE = 0x9,
+	PKT_TYPE_DATA = 0xA,
+	PKT_TYPE_SERVICE_MESSAGE = 0xB,
+	PKT_TYPE_REAUTH_MESSAGE = 0xC,
+	PKT_TYPE_KEEPALIVE = 0xD,
+	PKT_TYPE_CLOSE_CHANNEL = 0x10,
+	PKT_TYPE_CLOSE_CHANNEL_RESPONSE = 0x11
+} RdgPktType;
 
 /* HTTP tunnel auth fields present flags. */
-#define HTTP_TUNNEL_AUTH_FIELD_SOH 0x1
+// #define HTTP_TUNNEL_AUTH_FIELD_SOH 0x1
 
 /* HTTP tunnel auth response fields present flags. */
 #define HTTP_TUNNEL_AUTH_RESPONSE_FIELD_REDIR_FLAGS 0x1
@@ -79,16 +103,7 @@
 
 /* HTTP tunnel packet fields present flags. */
 #define HTTP_TUNNEL_PACKET_FIELD_PAA_COOKIE 0x1
-#define HTTP_TUNNEL_PACKET_FIELD_REAUTH 0x2
-
-/* HTTP tunnel redir flags. */
-#define HTTP_TUNNEL_REDIR_ENABLE_ALL 0x80000000
-#define HTTP_TUNNEL_REDIR_DISABLE_ALL 0x40000000
-#define HTTP_TUNNEL_REDIR_DISABLE_DRIVE 0x1
-#define HTTP_TUNNEL_REDIR_DISABLE_PRINTER 0x2
-#define HTTP_TUNNEL_REDIR_DISABLE_PORT 0x4
-#define HTTP_TUNNEL_REDIR_DISABLE_CLIPBOARD 0x8
-#define HTTP_TUNNEL_REDIR_DISABLE_PNP 0x10
+// #define HTTP_TUNNEL_PACKET_FIELD_REAUTH 0x2
 
 /* HTTP tunnel response fields present flags. */
 #define HTTP_TUNNEL_RESPONSE_FIELD_TUNNEL_ID 0x1
@@ -104,99 +119,9 @@
 #define HTTP_CAPABILITY_REAUTH 0x10
 #define HTTP_CAPABILITY_UDP_TRANSPORT 0x20
 
-#define WEBSOCKET_MASK_BIT 0x80
-#define WEBSOCKET_FIN_BIT 0x80
-
-typedef enum _WEBSOCKET_OPCODE
-{
-	WebsocketContinuationOpcode = 0x0,
-	WebsocketTextOpcode = 0x1,
-	WebsocketBinaryOpcode = 0x2,
-	WebsocketCloseOpcode = 0x8,
-	WebsocketPingOpcode = 0x9,
-	WebsocketPongOpcode = 0xa,
-} WEBSOCKET_OPCODE;
-
-typedef enum _WEBSOCKET_STATE
-{
-	WebsocketStateOpcodeAndFin,
-	WebsocketStateLengthAndMasking,
-	WebsocketStateShortLength,
-	WebsocketStateLongLength,
-	WebSocketStateMaskingKey,
-	WebSocketStatePayload,
-} WEBSOCKET_STATE;
-
-typedef struct
-{
-	size_t payloadLength;
-	uint32_t maskingKey;
-	BOOL masking;
-	BOOL closeSent;
-	BYTE opcode;
-	BYTE fragmentOriginalOpcode;
-	BYTE lengthAndMaskPosition;
-	WEBSOCKET_STATE state;
-	wStream* responseStreamBuffer;
-} rdg_http_websocket_context;
-typedef enum _CHUNK_STATE
-{
-	ChunkStateLenghHeader,
-	ChunkStateData,
-	ChunkStateFooter
-} CHUNK_STATE;
-
-typedef struct
-{
-	size_t nextOffset;
-	size_t headerFooterPos;
-	CHUNK_STATE state;
-	char lenBuffer[11];
-} rdg_http_encoding_chunked_context;
-
-typedef struct
-{
-	TRANSFER_ENCODING httpTransferEncoding;
-	BOOL isWebsocketTransport;
-	union _context
-	{
-		rdg_http_encoding_chunked_context chunked;
-		rdg_http_websocket_context websocket;
-	} context;
-} rdg_http_encoding_context;
-
-struct rdp_rdg
-{
-	rdpContext* context;
-	rdpSettings* settings;
-	BOOL attached;
-	BIO* frontBio;
-	rdpTls* tlsIn;
-	rdpTls* tlsOut;
-	rdpNtlm* ntlm;
-	HttpContext* http;
-	CRITICAL_SECTION writeSection;
-
-	UUID guid;
-
-	int state;
-	UINT16 packetRemainingCount;
-	UINT16 reserved1;
-	int timeout;
-	UINT16 extAuth;
-	UINT16 reserved2;
-	rdg_http_encoding_context transferEncoding;
-};
-
-enum
-{
-	RDG_CLIENT_STATE_INITIAL,
-	RDG_CLIENT_STATE_HANDSHAKE,
-	RDG_CLIENT_STATE_TUNNEL_CREATE,
-	RDG_CLIENT_STATE_TUNNEL_AUTHORIZE,
-	RDG_CLIENT_STATE_CHANNEL_CREATE,
-	RDG_CLIENT_STATE_OPENED,
-};
+static const char RDG_METHOD_OUT_DATA[] = "RDG_OUT_DATA";
+/* RFC 6455 4.1 requires GET for a websocket upgrade, some HTTP proxies reject anything else */
+static const char RDG_METHOD_WEBSOCKET[] = "GET";
 
 #pragma pack(push, 1)
 
@@ -224,7 +149,7 @@ static const t_flag_mapping tunnel_response_fields_present[] = {
 
 static const t_flag_mapping channel_response_fields_present[] = {
 	{ HTTP_CHANNEL_RESPONSE_FIELD_CHANNELID, "HTTP_CHANNEL_RESPONSE_FIELD_CHANNELID" },
-	{ HTTP_CHANNEL_RESPONSE_OPTIONAL, "HTTP_CHANNEL_RESPONSE_OPTIONAL" },
+	{ HTTP_CHANNEL_RESPONSE_FIELD_AUTHNCOOKIE, "HTTP_CHANNEL_RESPONSE_FIELD_AUTHNCOOKIE" },
 	{ HTTP_CHANNEL_RESPONSE_FIELD_UDPPORT, "HTTP_CHANNEL_RESPONSE_FIELD_UDPPORT" }
 };
 
@@ -240,7 +165,8 @@ static const t_flag_mapping extended_auth[] = {
 	{ HTTP_EXTENDED_AUTH_NONE, "HTTP_EXTENDED_AUTH_NONE" },
 	{ HTTP_EXTENDED_AUTH_SC, "HTTP_EXTENDED_AUTH_SC" },
 	{ HTTP_EXTENDED_AUTH_PAA, "HTTP_EXTENDED_AUTH_PAA" },
-	{ HTTP_EXTENDED_AUTH_SSPI_NTLM, "HTTP_EXTENDED_AUTH_SSPI_NTLM" }
+	{ HTTP_EXTENDED_AUTH_SSPI_NTLM, "HTTP_EXTENDED_AUTH_SSPI_NTLM" },
+	{ HTTP_EXTENDED_AUTH_BEARER, "HTTP_EXTENDED_AUTH_BEARER" }
 };
 
 static const t_flag_mapping capabilities_enum[] = {
@@ -252,81 +178,124 @@ static const t_flag_mapping capabilities_enum[] = {
 	{ HTTP_CAPABILITY_UDP_TRANSPORT, "HTTP_CAPABILITY_UDP_TRANSPORT" }
 };
 
-static const char* flags_to_string(UINT32 flags, const t_flag_mapping* map, size_t elements)
+WINPR_ATTR_NODISCARD
+static const char* rdg_pkt_type_to_string(int type)
 {
-	size_t x = 0;
-	static char buffer[1024] = { 0 };
-	char fields[12];
-	memset(buffer, 0, sizeof(buffer));
+#define ENTRY(x) \
+	case x:      \
+		return #x
 
-	for (x = 0; x < elements; x++)
+	switch (type)
 	{
-		if (buffer[0] != '\0')
-			strcat(buffer, "|");
+		ENTRY(PKT_TYPE_HANDSHAKE_REQUEST);
+		ENTRY(PKT_TYPE_HANDSHAKE_RESPONSE);
+		ENTRY(PKT_TYPE_EXTENDED_AUTH_MSG);
+		ENTRY(PKT_TYPE_TUNNEL_CREATE);
+		ENTRY(PKT_TYPE_TUNNEL_RESPONSE);
+		ENTRY(PKT_TYPE_TUNNEL_AUTH);
+		ENTRY(PKT_TYPE_TUNNEL_AUTH_RESPONSE);
+		ENTRY(PKT_TYPE_CHANNEL_CREATE);
+		ENTRY(PKT_TYPE_CHANNEL_RESPONSE);
+		ENTRY(PKT_TYPE_DATA);
+		ENTRY(PKT_TYPE_SERVICE_MESSAGE);
+		ENTRY(PKT_TYPE_REAUTH_MESSAGE);
+		ENTRY(PKT_TYPE_KEEPALIVE);
+		ENTRY(PKT_TYPE_CLOSE_CHANNEL);
+		ENTRY(PKT_TYPE_CLOSE_CHANNEL_RESPONSE);
+		default:
+			return "PKT_TYPE_UNKNOWN";
+	}
+#undef ENTRY
+}
 
-		if ((map[x].code & flags) != 0)
-			strcat(buffer, map[x].name);
+WINPR_ATTR_NODISCARD
+static const char* flags_to_string(UINT32 flags, const t_flag_mapping* map, size_t elements,
+                                   char* buffer, size_t size)
+{
+	char fields[12] = WINPR_C_ARRAY_INIT;
+
+	/* the caller owns the buffer and may pass it more than once, so clear it first */
+	if (size > 0)
+		buffer[0] = '\0';
+
+	for (size_t x = 0; x < elements; x++)
+	{
+		const t_flag_mapping* cur = &map[x];
+
+		if ((cur->code & flags) != 0)
+			winpr_str_append(cur->name, buffer, size, "|");
 	}
 
-	sprintf_s(fields, ARRAYSIZE(fields), " [%04" PRIx32 "]", flags);
-	strcat(buffer, fields);
+	(void)sprintf_s(fields, ARRAYSIZE(fields), " [%04" PRIx32 "]", flags);
+	winpr_str_append(fields, buffer, size, nullptr);
 	return buffer;
 }
 
-static const char* channel_response_fields_present_to_string(UINT16 fieldsPresent)
+WINPR_ATTR_NODISCARD
+static const char* channel_response_fields_present_to_string(UINT16 fieldsPresent, char* buffer,
+                                                             size_t size)
 {
 	return flags_to_string(fieldsPresent, channel_response_fields_present,
-	                       ARRAYSIZE(channel_response_fields_present));
+	                       ARRAYSIZE(channel_response_fields_present), buffer, size);
 }
 
-static const char* tunnel_response_fields_present_to_string(UINT16 fieldsPresent)
+WINPR_ATTR_NODISCARD
+static const char* tunnel_response_fields_present_to_string(UINT16 fieldsPresent, char* buffer,
+                                                            size_t size)
 {
 	return flags_to_string(fieldsPresent, tunnel_response_fields_present,
-	                       ARRAYSIZE(tunnel_response_fields_present));
+	                       ARRAYSIZE(tunnel_response_fields_present), buffer, size);
 }
 
-static const char* tunnel_authorization_response_fields_present_to_string(UINT16 fieldsPresent)
+WINPR_ATTR_NODISCARD
+static const char* tunnel_authorization_response_fields_present_to_string(UINT16 fieldsPresent,
+                                                                          char* buffer, size_t size)
 {
 	return flags_to_string(fieldsPresent, tunnel_authorization_response_fields_present,
-	                       ARRAYSIZE(tunnel_authorization_response_fields_present));
+	                       ARRAYSIZE(tunnel_authorization_response_fields_present), buffer, size);
 }
 
-static const char* extended_auth_to_string(UINT16 auth)
+WINPR_ATTR_NODISCARD
+static const char* extended_auth_to_string(UINT16 auth, char* buffer, size_t size)
 {
 	if (auth == HTTP_EXTENDED_AUTH_NONE)
 		return "HTTP_EXTENDED_AUTH_NONE [0x0000]";
 
-	return flags_to_string(auth, extended_auth, ARRAYSIZE(extended_auth));
+	return flags_to_string(auth, extended_auth, ARRAYSIZE(extended_auth), buffer, size);
 }
 
-static const char* capabilities_enum_to_string(UINT32 capabilities)
+WINPR_ATTR_NODISCARD
+static const char* capabilities_enum_to_string(UINT32 capabilities, char* buffer, size_t size)
 {
-	return flags_to_string(capabilities, capabilities_enum, ARRAYSIZE(capabilities_enum));
+	return flags_to_string(capabilities, capabilities_enum, ARRAYSIZE(capabilities_enum), buffer,
+	                       size);
 }
 
-static BOOL rdg_read_http_unicode_string(wStream* s, const WCHAR** string, UINT16* lengthInBytes)
+WINPR_ATTR_NODISCARD
+static BOOL rdg_read_http_unicode_string(wLog* log, wStream* s, const WCHAR** string,
+                                         UINT16* lengthInBytes)
 {
-	WCHAR* str;
-	UINT16 strLenBytes;
+	UINT16 strLenBytes = 0;
 	size_t rem = Stream_GetRemainingLength(s);
 
 	/* Read length of the string */
-	if (rem < 4)
+	if (!Stream_CheckAndLogRequiredLengthWLog(log, s, 4))
 	{
-		WLog_ERR(TAG, "[%s]: Could not read stream length, only have % " PRIuz " bytes", rem);
+		WLog_Print(log, WLOG_ERROR, "Could not read stream length, only have %" PRIuz " bytes",
+		           rem);
 		return FALSE;
 	}
 	Stream_Read_UINT16(s, strLenBytes);
 
 	/* Remember position of our string */
-	str = (WCHAR*)Stream_Pointer(s);
+	const WCHAR* str = Stream_ConstPointer(s);
 
 	/* seek past the string - if this fails something is wrong */
 	if (!Stream_SafeSeek(s, strLenBytes))
 	{
-		WLog_ERR(TAG,
-		         "[%s]: Could not read stream data, only have % " PRIuz " bytes, expected %" PRIu16,
-		         rem - 4, strLenBytes);
+		WLog_Print(log, WLOG_ERROR,
+		           "Could not read stream data, only have %" PRIuz " bytes, expected %" PRIu16,
+		           rem - 4, strLenBytes);
 		return FALSE;
 	}
 
@@ -339,14 +308,88 @@ static BOOL rdg_read_http_unicode_string(wStream* s, const WCHAR** string, UINT1
 	return TRUE;
 }
 
-static BOOL rdg_write_chunked(BIO* bio, wStream* sPacket)
+WINPR_ATTR_NODISCARD
+static BOOL rdg_redirect_continue(rdpRdg* rdg)
 {
-	size_t len;
-	int status;
-	wStream* sChunk;
+	if (freerdp_shall_disconnect_context(rdg->context))
+	{
+		freerdp_set_last_error_if_not(rdg->context, FREERDP_ERROR_CONNECT_CANCELLED);
+		return FALSE;
+	}
+	if (GetTickCount64() >= rdg->redirectDeadline)
+	{
+		WLog_Print(rdg->log, WLOG_ERROR, "[RDG-REUSE] Gateway response timeout expired");
+		freerdp_set_last_error_if_not(rdg->context, FREERDP_ERROR_CONNECT_TRANSPORT_FAILED);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+static void rdg_redirect_wait(rdpRdg* rdg, BIO* bio, BOOL writing)
+{
+	const UINT64 now = GetTickCount64();
+	if (now >= rdg->redirectDeadline)
+		return;
+	const long timeout = (long)MIN(50, rdg->redirectDeadline - now);
+	const long rc = (BIO_should_read(bio) || (!BIO_should_write(bio) && !writing))
+	                    ? BIO_wait_read(bio, timeout)
+	                    : BIO_wait_write(bio, timeout);
+	/* Readiness is advisory. Retry the I/O and check the shared deadline again. */
+	WINPR_UNUSED(rc);
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL rdg_redirect_flush(rdpRdg* rdg, BIO* bio)
+{
+	while (rdg_redirect_continue(rdg))
+	{
+		const int rc = BIO_flush(bio);
+		if ((rc <= 0) && !BIO_should_retry(bio))
+			return FALSE;
+
+		/* The buffered socket can accept a whole write without sending it, and the
+		 * TLS BIO can report a successful flush while bytes are still queued. */
+		if ((rc > 0) && (BIO_wpending(bio) == 0) && (BIO_write_blocked(bio) <= 0))
+			return TRUE;
+		if ((BIO_wpending(bio) > 0) && (BIO_write_blocked(bio) <= 0) && !BIO_should_retry(bio))
+			return FALSE;
+		rdg_redirect_wait(rdg, bio, TRUE);
+	}
+	return FALSE;
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL rdg_redirect_write(rdpRdg* rdg, BIO* bio, const BYTE* data, size_t length)
+{
+	size_t offset = 0;
+	while (offset < length)
+	{
+		if (!rdg_redirect_continue(rdg))
+			return FALSE;
+		const int rc = BIO_write(bio, data + offset, (int)(length - offset));
+		if (rc <= 0)
+		{
+			if (!BIO_should_retry(bio))
+				return FALSE;
+			rdg_redirect_wait(rdg, bio, TRUE);
+			continue;
+		}
+		offset += (size_t)rc;
+	}
+	return rdg_redirect_flush(rdg, bio);
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL rdg_write_chunked(rdpRdg* rdg, wStream* sPacket)
+{
+	size_t len = 0;
+	BOOL status = FALSE;
+	BIO* bio = rdg->tlsIn->bio;
+	wStream* sChunk = nullptr;
 	char chunkSize[11];
-	sprintf_s(chunkSize, sizeof(chunkSize), "%" PRIXz "\r\n", Stream_Length(sPacket));
-	sChunk = Stream_New(NULL, strnlen(chunkSize, sizeof(chunkSize)) + Stream_Length(sPacket) + 2);
+	(void)sprintf_s(chunkSize, sizeof(chunkSize), "%" PRIXz "\r\n", Stream_Length(sPacket));
+	sChunk =
+	    Stream_New(nullptr, strnlen(chunkSize, sizeof(chunkSize)) + Stream_Length(sPacket) + 2);
 
 	if (!sChunk)
 		return FALSE;
@@ -358,601 +401,192 @@ static BOOL rdg_write_chunked(BIO* bio, wStream* sPacket)
 	len = Stream_Length(sChunk);
 
 	if (len > INT_MAX)
+	{
+		Stream_Free(sChunk, TRUE);
 		return FALSE;
+	}
 
-	status = BIO_write(bio, Stream_Buffer(sChunk), (int)len);
+	ERR_clear_error();
+	if (rdg->redirectDeadline)
+	{
+		EnterCriticalSection(&rdg->writeSection);
+		status = rdg_redirect_write(rdg, bio, Stream_Buffer(sChunk), len);
+		LeaveCriticalSection(&rdg->writeSection);
+	}
+	else
+		status = BIO_write(bio, Stream_Buffer(sChunk), (int)len) == (int)len;
 	Stream_Free(sChunk, TRUE);
 
-	if (status != len)
-		return FALSE;
-
-	return TRUE;
+	return status;
 }
 
-static BOOL rdg_write_websocket(BIO* bio, wStream* sPacket, WEBSOCKET_OPCODE opcode)
+WINPR_ATTR_NODISCARD
+static BOOL rdg_write_websocket(rdpRdg* rdg, wStream* sPacket)
 {
-	size_t len;
-	size_t fullLen;
-	int status;
-	wStream* sWS;
+	BIO* bio = rdg->tlsOut->bio;
+	websocket_context* websocket = rdg->transferEncoding.websocket;
 
-	uint32_t maskingKey;
+	if (!rdg->redirectDeadline)
+		return websocket_context_write_wstream(websocket, bio, sPacket, WebsocketBinaryOpcode);
 
-	size_t streamPos;
-
-	len = Stream_Length(sPacket);
-	Stream_SetPosition(sPacket, 0);
-
-	if (len > INT_MAX)
+	/* While a redirected channel is replaced, writes are bounded by the phase deadline and
+	 * cancellation, like the chunked HTTP writes. websocket_context_write_wstream waits for
+	 * a blocked socket without either. */
+	wStream* frame = websocket_context_frame_new(websocket, sPacket, WebsocketBinaryOpcode);
+	if (!frame)
 		return FALSE;
 
-	if (len < 126)
-		fullLen = len + 6; /* 2 byte "mini header" + 4 byte masking key */
-	else if (len < 0x10000)
-		fullLen = len + 8; /* 2 byte "mini header" + 2 byte length + 4 byte masking key */
-	else
-		fullLen = len + 14; /* 2 byte "mini header" + 8 byte length + 4 byte masking key */
-
-	sWS = Stream_New(NULL, fullLen);
-	if (!sWS)
-		return FALSE;
-
-	winpr_RAND((BYTE*)&maskingKey, 4);
-
-	Stream_Write_UINT8(sWS, WEBSOCKET_FIN_BIT | opcode);
-	if (len < 126)
-		Stream_Write_UINT8(sWS, len | WEBSOCKET_MASK_BIT);
-	else if (len < 0x10000)
-	{
-		Stream_Write_UINT8(sWS, 126 | WEBSOCKET_MASK_BIT);
-		Stream_Write_UINT16_BE(sWS, len);
-	}
-	else
-	{
-		Stream_Write_UINT8(sWS, 127 | WEBSOCKET_MASK_BIT);
-		Stream_Write_UINT32_BE(sWS, 0); /* payload is limited to INT_MAX */
-		Stream_Write_UINT32_BE(sWS, len);
-	}
-	Stream_Write_UINT32(sWS, maskingKey);
-
-	/* mask as much as possible with 32bit access */
-	for (streamPos = 0; streamPos + 4 <= len; streamPos += 4)
-	{
-		uint32_t data;
-		Stream_Read_UINT32(sPacket, data);
-		Stream_Write_UINT32(sWS, data ^ maskingKey);
-	}
-
-	/* mask the rest byte by byte */
-	for (; streamPos < len; streamPos++)
-	{
-		BYTE data;
-		BYTE* partialMask = ((BYTE*)&maskingKey) + (streamPos % 4);
-		Stream_Read_UINT8(sPacket, data);
-		Stream_Write_UINT8(sWS, data ^ *partialMask);
-	}
-
-	Stream_SealLength(sWS);
-
-	status = BIO_write(bio, Stream_Buffer(sWS), Stream_Length(sWS));
-	Stream_Free(sWS, TRUE);
-
-	if (status != fullLen)
-		return FALSE;
-
-	return TRUE;
+	EnterCriticalSection(&rdg->writeSection);
+	const BOOL status = rdg_redirect_write(rdg, bio, Stream_Buffer(frame), Stream_Length(frame));
+	LeaveCriticalSection(&rdg->writeSection);
+	Stream_Free(frame, TRUE);
+	return status;
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL rdg_write_packet(rdpRdg* rdg, wStream* sPacket)
 {
 	if (rdg->transferEncoding.isWebsocketTransport)
-	{
-		if (rdg->transferEncoding.context.websocket.closeSent)
-			return FALSE;
-		return rdg_write_websocket(rdg->tlsOut->bio, sPacket, WebsocketBinaryOpcode);
-	}
+		return rdg_write_websocket(rdg, sPacket);
 
-	return rdg_write_chunked(rdg->tlsIn->bio, sPacket);
+	return rdg_write_chunked(rdg, sPacket);
 }
 
-static int rdg_websocket_read_data(BIO* bio, BYTE* pBuffer, size_t size,
-                                   rdg_http_websocket_context* encodingContext)
-{
-	int status;
-
-	if (encodingContext->payloadLength == 0)
-	{
-		encodingContext->state = WebsocketStateOpcodeAndFin;
-		return 0;
-	}
-
-	status =
-	    BIO_read(bio, pBuffer,
-	             (encodingContext->payloadLength < size ? encodingContext->payloadLength : size));
-	if (status <= 0)
-		return status;
-
-	encodingContext->payloadLength -= status;
-
-	if (encodingContext->payloadLength == 0)
-		encodingContext->state = WebsocketStateOpcodeAndFin;
-
-	return status;
-}
-
-static int rdg_websocket_read_discard(BIO* bio, rdg_http_websocket_context* encodingContext)
-{
-	char _dummy[256];
-	int status;
-
-	if (encodingContext->payloadLength == 0)
-	{
-		encodingContext->state = WebsocketStateOpcodeAndFin;
-		return 0;
-	}
-
-	status = BIO_read(bio, _dummy, sizeof(_dummy));
-	if (status <= 0)
-		return status;
-
-	encodingContext->payloadLength -= status;
-
-	if (encodingContext->payloadLength == 0)
-		encodingContext->state = WebsocketStateOpcodeAndFin;
-
-	return status;
-}
-
-static int rdg_websocket_read_wstream(BIO* bio, wStream* s,
-                                      rdg_http_websocket_context* encodingContext)
-{
-	int status;
-
-	if (encodingContext->payloadLength == 0)
-	{
-		encodingContext->state = WebsocketStateOpcodeAndFin;
-		return 0;
-	}
-	if (s == NULL || Stream_GetRemainingCapacity(s) != encodingContext->payloadLength)
-		return -1;
-
-	status = BIO_read(bio, Stream_Pointer(s), encodingContext->payloadLength);
-	if (status <= 0)
-		return status;
-
-	Stream_Seek(s, status);
-
-	encodingContext->payloadLength -= status;
-
-	if (encodingContext->payloadLength == 0)
-	{
-		encodingContext->state = WebsocketStateOpcodeAndFin;
-		Stream_SealLength(s);
-		Stream_SetPosition(s, 0);
-	}
-
-	return status;
-}
-
-static BOOL rdg_websocket_reply_close(BIO* bio, wStream* s)
-{
-	/* write back close */
-	wStream* closeFrame;
-	uint16_t maskingKey1;
-	uint16_t maskingKey2;
-	int status;
-	size_t closeDataLen;
-
-	closeDataLen = 0;
-	if (s != NULL && Stream_Length(s) >= 2)
-		closeDataLen = 2;
-
-	closeFrame = Stream_New(NULL, 6 + closeDataLen);
-	Stream_Write_UINT8(closeFrame, WEBSOCKET_FIN_BIT | WebsocketPongOpcode);
-	Stream_Write_UINT8(closeFrame, closeDataLen | WEBSOCKET_MASK_BIT); /* no payload */
-	winpr_RAND((BYTE*)&maskingKey1, 2);
-	winpr_RAND((BYTE*)&maskingKey2, 2);
-	Stream_Write_UINT16(closeFrame, maskingKey1);
-	Stream_Write_UINT16(closeFrame, maskingKey2); /* unused half, max 2 bytes of data */
-
-	if (closeDataLen == 2)
-	{
-		uint16_t data;
-		Stream_Read_UINT16(s, data);
-		Stream_Write_UINT16(s, data ^ maskingKey1);
-	}
-	Stream_SealLength(closeFrame);
-
-	status = BIO_write(bio, Stream_Buffer(closeFrame), Stream_Length(closeFrame));
-	/* server MUST close socket now. The server is not allowed anymore to
-	 * send frames but if he does, nothing bad would happen */
-	if (status < 0)
-		return FALSE;
-	return TRUE;
-}
-
-static BOOL rdg_websocket_reply_pong(BIO* bio, wStream* s)
-{
-	wStream* closeFrame;
-	uint32_t maskingKey;
-	int status;
-
-	if (s != NULL)
-		return rdg_write_websocket(bio, s, WebsocketPongOpcode);
-
-	closeFrame = Stream_New(NULL, 6);
-	Stream_Write_UINT8(closeFrame, WEBSOCKET_FIN_BIT | WebsocketPongOpcode);
-	Stream_Write_UINT8(closeFrame, 0 | WEBSOCKET_MASK_BIT); /* no payload */
-	winpr_RAND((BYTE*)&maskingKey, 4);
-	Stream_Write_UINT32(closeFrame, maskingKey); /* dummy masking key. */
-	Stream_SealLength(closeFrame);
-
-	status = BIO_write(bio, Stream_Buffer(closeFrame), Stream_Length(closeFrame));
-
-	if (status < 0)
-		return FALSE;
-	return TRUE;
-}
-
-static int rdg_websocket_handle_payload(BIO* bio, BYTE* pBuffer, size_t size,
-                                        rdg_http_websocket_context* encodingContext)
-{
-	int status;
-	BYTE effectiveOpcode = ((encodingContext->opcode & 0xf) == WebsocketContinuationOpcode
-	                            ? encodingContext->fragmentOriginalOpcode & 0xf
-	                            : encodingContext->opcode & 0xf);
-
-	switch (effectiveOpcode)
-	{
-		case WebsocketBinaryOpcode:
-		{
-			status = rdg_websocket_read_data(bio, pBuffer, size, encodingContext);
-			if (status < 0)
-				return status;
-
-			return status;
-		}
-		break;
-		case WebsocketPingOpcode:
-		{
-			if (encodingContext->responseStreamBuffer == NULL)
-				encodingContext->responseStreamBuffer =
-				    Stream_New(NULL, encodingContext->payloadLength);
-
-			status = rdg_websocket_read_wstream(bio, encodingContext->responseStreamBuffer,
-			                                    encodingContext);
-			if (status < 0)
-				return status;
-
-			if (encodingContext->payloadLength == 0)
-			{
-				if (!encodingContext->closeSent)
-					rdg_websocket_reply_pong(bio, encodingContext->responseStreamBuffer);
-
-				if (encodingContext->responseStreamBuffer)
-					Stream_Free(encodingContext->responseStreamBuffer, TRUE);
-				encodingContext->responseStreamBuffer = NULL;
-			}
-		}
-		break;
-		case WebsocketCloseOpcode:
-		{
-			if (encodingContext->responseStreamBuffer == NULL)
-				encodingContext->responseStreamBuffer =
-				    Stream_New(NULL, encodingContext->payloadLength);
-
-			status = rdg_websocket_read_wstream(bio, encodingContext->responseStreamBuffer,
-			                                    encodingContext);
-			if (status < 0)
-				return status;
-
-			if (encodingContext->payloadLength == 0)
-			{
-				rdg_websocket_reply_close(bio, encodingContext->responseStreamBuffer);
-				encodingContext->closeSent = TRUE;
-
-				if (encodingContext->responseStreamBuffer)
-					Stream_Free(encodingContext->responseStreamBuffer, TRUE);
-				encodingContext->responseStreamBuffer = NULL;
-			}
-		}
-		break;
-		default:
-			WLog_WARN(TAG, "Unimplemented websocket opcode %x. Dropping", effectiveOpcode & 0xf);
-
-			status = rdg_websocket_read_discard(bio, encodingContext);
-			if (status < 0)
-				return status;
-	}
-	/* return how many bytes have been written to pBuffer.
-	 * Only WebsocketBinaryOpcode writes into it and it returns directly */
-	return 0;
-}
-
-static int rdg_websocket_read(BIO* bio, BYTE* pBuffer, size_t size,
-                              rdg_http_websocket_context* encodingContext)
-{
-	int status;
-	int effectiveDataLen = 0;
-	assert(encodingContext != NULL);
-	while (TRUE)
-	{
-		switch (encodingContext->state)
-		{
-			case WebsocketStateOpcodeAndFin:
-			{
-				BYTE buffer[1];
-				status = BIO_read(bio, (char*)buffer, 1);
-				if (status <= 0)
-					return (effectiveDataLen > 0 ? effectiveDataLen : status);
-
-				encodingContext->opcode = buffer[0];
-				if (((encodingContext->opcode & 0xf) != WebsocketContinuationOpcode) &&
-				    (encodingContext->opcode & 0xf) < 0x08)
-					encodingContext->fragmentOriginalOpcode = encodingContext->opcode;
-				encodingContext->state = WebsocketStateLengthAndMasking;
-			}
-			break;
-			case WebsocketStateLengthAndMasking:
-			{
-				BYTE buffer[1];
-				BYTE len;
-				status = BIO_read(bio, (char*)buffer, 1);
-				if (status <= 0)
-					return (effectiveDataLen > 0 ? effectiveDataLen : status);
-
-				encodingContext->masking = ((buffer[0] & WEBSOCKET_MASK_BIT) == WEBSOCKET_MASK_BIT);
-				encodingContext->lengthAndMaskPosition = 0;
-				encodingContext->payloadLength = 0;
-				len = buffer[0] & 0x7f;
-				if (len < 126)
-				{
-					encodingContext->payloadLength = len;
-					encodingContext->state = (encodingContext->masking ? WebSocketStateMaskingKey
-					                                                   : WebSocketStatePayload);
-				}
-				else if (len == 126)
-					encodingContext->state = WebsocketStateShortLength;
-				else
-					encodingContext->state = WebsocketStateLongLength;
-			}
-			break;
-			case WebsocketStateShortLength:
-			case WebsocketStateLongLength:
-			{
-				BYTE buffer[1];
-				BYTE lenLength = (encodingContext->state == WebsocketStateShortLength ? 2 : 8);
-				while (encodingContext->lengthAndMaskPosition < lenLength)
-				{
-					status = BIO_read(bio, (char*)buffer, 1);
-					if (status <= 0)
-						return (effectiveDataLen > 0 ? effectiveDataLen : status);
-
-					encodingContext->payloadLength =
-					    (encodingContext->payloadLength) << 8 | buffer[0];
-					encodingContext->lengthAndMaskPosition += status;
-				}
-				encodingContext->state =
-				    (encodingContext->masking ? WebSocketStateMaskingKey : WebSocketStatePayload);
-			}
-			break;
-			case WebSocketStateMaskingKey:
-			{
-				WLog_WARN(
-				    TAG, "Websocket Server sends data with masking key. This is against RFC 6455.");
-				return -1;
-			}
-			break;
-			case WebSocketStatePayload:
-			{
-				status = rdg_websocket_handle_payload(bio, pBuffer, size, encodingContext);
-				if (status < 0)
-					return (effectiveDataLen > 0 ? effectiveDataLen : status);
-
-				effectiveDataLen += status;
-
-				if ((size_t)status == size)
-					return effectiveDataLen;
-				pBuffer += status;
-				size -= status;
-			}
-		}
-	}
-	/* should be unreachable */
-	return -1;
-}
-static int rdg_chuncked_read(BIO* bio, BYTE* pBuffer, size_t size,
-                             rdg_http_encoding_chunked_context* encodingContext)
-{
-	int status;
-	int effectiveDataLen = 0;
-	assert(encodingContext != NULL);
-	while (TRUE)
-	{
-		switch (encodingContext->state)
-		{
-			case ChunkStateData:
-			{
-				status = BIO_read(
-				    bio, pBuffer,
-				    (size > encodingContext->nextOffset ? encodingContext->nextOffset : size));
-				if (status <= 0)
-					return (effectiveDataLen > 0 ? effectiveDataLen : status);
-
-				encodingContext->nextOffset -= status;
-				if (encodingContext->nextOffset == 0)
-				{
-					encodingContext->state = ChunkStateFooter;
-					encodingContext->headerFooterPos = 0;
-				}
-				effectiveDataLen += status;
-
-				if ((size_t)status == size)
-					return effectiveDataLen;
-
-				pBuffer += status;
-				size -= status;
-			}
-			break;
-			case ChunkStateFooter:
-			{
-				char _dummy[2];
-				assert(encodingContext->nextOffset == 0);
-				assert(encodingContext->headerFooterPos < 2);
-				status = BIO_read(bio, _dummy, 2 - encodingContext->headerFooterPos);
-				if (status >= 0)
-				{
-					encodingContext->headerFooterPos += status;
-					if (encodingContext->headerFooterPos == 2)
-					{
-						encodingContext->state = ChunkStateLenghHeader;
-						encodingContext->headerFooterPos = 0;
-					}
-				}
-				else
-					return (effectiveDataLen > 0 ? effectiveDataLen : status);
-			}
-			break;
-			case ChunkStateLenghHeader:
-			{
-				BOOL _haveNewLine = FALSE;
-				size_t tmp;
-				char* dst = &encodingContext->lenBuffer[encodingContext->headerFooterPos];
-				assert(encodingContext->nextOffset == 0);
-				while (encodingContext->headerFooterPos < 10 && !_haveNewLine)
-				{
-					status = BIO_read(bio, dst, 1);
-					if (status >= 0)
-					{
-						if (*dst == '\n')
-							_haveNewLine = TRUE;
-						encodingContext->headerFooterPos += status;
-						dst += status;
-					}
-					else
-						return (effectiveDataLen > 0 ? effectiveDataLen : status);
-				}
-
-				*dst = '\0';
-
-				/* strtoul is tricky, error are reported via errno, we also need
-				 * to ensure the result does not overflow */
-				errno = 0;
-				tmp = strtoul(encodingContext->lenBuffer, NULL, 16);
-				if ((errno != 0) || (tmp > SIZE_MAX))
-					return -1;
-				encodingContext->nextOffset = tmp;
-				encodingContext->state = ChunkStateData;
-
-				if (encodingContext->nextOffset == 0)
-				{ /* end of stream */
-					int fd = BIO_get_fd(bio, NULL);
-					if (fd >= 0)
-						closesocket((SOCKET)fd);
-
-					WLog_WARN(TAG, "cunked encoding end of stream received");
-					encodingContext->headerFooterPos = 0;
-					encodingContext->state = ChunkStateFooter;
-				}
-			}
-			break;
-			default:
-				/* invalid state */
-				return -1;
-		}
-	}
-	return -1;
-}
-
-static int rdg_socket_read(BIO* bio, BYTE* pBuffer, size_t size,
+WINPR_ATTR_NODISCARD
+static int rdg_socket_read(BIO* bio, rdpContext* context, BYTE* pBuffer, size_t size,
                            rdg_http_encoding_context* encodingContext)
 {
-	assert(encodingContext != NULL);
-	if (encodingContext->isWebsocketTransport)
+	WINPR_ASSERT(encodingContext != nullptr);
+	if (size > INT32_MAX)
 	{
-		return rdg_websocket_read(bio, pBuffer, size, &encodingContext->context.websocket);
+		/* fatal, callers must not take a stale retry flag for a blocked read */
+		BIO_clear_flags(bio, BIO_FLAGS_SHOULD_RETRY);
+		return -1;
 	}
+
+	if (encodingContext->isWebsocketTransport)
+		return websocket_context_read(encodingContext->websocket, bio, pBuffer, size);
+
 	switch (encodingContext->httpTransferEncoding)
 	{
 		case TransferEncodingIdentity:
-			return BIO_read(bio, pBuffer, size);
+			ERR_clear_error();
+			return BIO_read(bio, pBuffer, (int)size);
 		case TransferEncodingChunked:
-			return rdg_chuncked_read(bio, pBuffer, size, &encodingContext->context.chunked);
+			return http_chuncked_read(bio, context, pBuffer, size, &encodingContext->chunked);
 		default:
+			WLog_ERR(TAG, "Unknown HTTP transfer encoding %u, aborting",
+			         encodingContext->httpTransferEncoding);
+			BIO_clear_flags(bio, BIO_FLAGS_SHOULD_RETRY);
 			return -1;
 	}
-	return -1; /* should not be reached */
 }
 
-static BOOL rdg_read_all(rdpTls* tls, BYTE* buffer, size_t size,
-                         rdg_http_encoding_context* transferEncoding)
+WINPR_ATTR_NODISCARD
+static BOOL rdg_shall_abort(rdpRdg* rdg)
+{
+	WINPR_ASSERT(rdg);
+	return freerdp_shall_disconnect_context(rdg->context);
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL rdg_read_all_until(rdpContext* context, rdpTls* tls, wStream* s, size_t size,
+                               rdg_http_encoding_context* transferEncoding, UINT64 deadline)
 {
 	size_t readCount = 0;
-	BYTE* pBuffer = buffer;
 
+	if (!Stream_EnsureRemainingCapacity(s, size))
+		return FALSE;
+
+	BYTE* pBuffer = Stream_Pointer(s);
 	while (readCount < size)
 	{
-		int status = rdg_socket_read(tls->bio, pBuffer, size - readCount, transferEncoding);
+		if (freerdp_shall_disconnect_context(context) || (deadline && GetTickCount64() >= deadline))
+			return FALSE;
 
+		int status =
+		    rdg_socket_read(tls->bio, tls->context, pBuffer, size - readCount, transferEncoding);
 		if (status <= 0)
 		{
 			if (!BIO_should_retry(tls->bio))
 				return FALSE;
 
-			Sleep(10);
+			long wait = 50;
+			if (deadline)
+			{
+				const UINT64 now = GetTickCount64();
+				if (now >= deadline)
+					return FALSE;
+				wait = (long)MIN(50, deadline - now);
+			}
+			const long rc = BIO_should_write(tls->bio) ? BIO_wait_write(tls->bio, wait)
+			                                           : BIO_wait_read(tls->bio, wait);
+			WINPR_UNUSED(rc);
 			continue;
 		}
 
-		readCount += status;
-		pBuffer += status;
+		readCount += WINPR_ASSERTING_INT_CAST(uint32_t, status);
+		pBuffer += WINPR_ASSERTING_INT_CAST(uint32_t, status);
 	}
 
 	return TRUE;
 }
 
-static wStream* rdg_receive_packet(rdpRdg* rdg)
+WINPR_ATTR_NODISCARD
+static BOOL rdg_read_all(rdpContext* context, rdpTls* tls, wStream* s, size_t size,
+                         rdg_http_encoding_context* transferEncoding)
 {
-	wStream* s;
+	return rdg_read_all_until(context, tls, s, size, transferEncoding, 0);
+}
+
+WINPR_ATTR_MALLOC(Stream_Free, 1)
+static wStream* rdg_receive_packet_until(rdpRdg* rdg, UINT64 deadline)
+{
 	const size_t header = sizeof(RdgPacketHeader);
-	size_t packetLength;
-	assert(header <= INT_MAX);
-	s = Stream_New(NULL, 1024);
+	size_t packetLength = 0;
+	wStream* s = Stream_New(nullptr, 1024);
 
 	if (!s)
-		return NULL;
+		return nullptr;
 
-	if (!rdg_read_all(rdg->tlsOut, Stream_Buffer(s), header, &rdg->transferEncoding))
-	{
-		Stream_Free(s, TRUE);
-		return NULL;
-	}
+	if (!rdg_read_all_until(rdg->context, rdg->tlsOut, s, header, &rdg->transferEncoding, deadline))
+		goto fail;
 
 	Stream_Seek(s, 4);
 	Stream_Read_UINT32(s, packetLength);
 
-	if ((packetLength > INT_MAX) || !Stream_EnsureCapacity(s, packetLength) ||
-	    (packetLength < header))
+	if ((packetLength > INT_MAX) || (packetLength < header))
+		goto fail;
+
+	const size_t requestBlockSize = 4096;
+	for (size_t offset = header; offset < packetLength; offset += requestBlockSize)
 	{
-		Stream_Free(s, TRUE);
-		return NULL;
+		size_t block = requestBlockSize;
+		if (offset + block > packetLength)
+			block = packetLength - offset;
+
+		if (!rdg_read_all_until(rdg->context, rdg->tlsOut, s, block, &rdg->transferEncoding,
+		                        deadline))
+			goto fail;
+
+		if (!Stream_SafeSeek(s, block))
+			goto fail;
 	}
 
-	if (!rdg_read_all(rdg->tlsOut, Stream_Buffer(s) + header, (int)packetLength - (int)header,
-	                  &rdg->transferEncoding))
-	{
-		Stream_Free(s, TRUE);
-		return NULL;
-	}
-
-	Stream_SetLength(s, packetLength);
+	if (!Stream_SetLength(s, packetLength))
+		goto fail;
 	return s;
+
+fail:
+	Stream_Free(s, TRUE);
+	return nullptr;
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL rdg_send_handshake(rdpRdg* rdg)
 {
-	wStream* s;
-	BOOL status;
-	s = Stream_New(NULL, 14);
+	BOOL status = FALSE;
+	wStream* s = Stream_New(nullptr, 14);
 
 	if (!s)
 		return FALSE;
@@ -976,40 +610,78 @@ static BOOL rdg_send_handshake(rdpRdg* rdg)
 	return status;
 }
 
+WINPR_ATTR_NODISCARD
+static BOOL rdg_send_extauth_sspi(rdpRdg* rdg)
+{
+	wStream* s = nullptr;
+	BOOL status = 0;
+	UINT32 packetSize = 8 + 4 + 2;
+
+	WINPR_ASSERT(rdg);
+
+	const SecBuffer* authToken = credssp_auth_get_output_buffer(rdg->auth);
+	if (!authToken)
+		return FALSE;
+	packetSize += authToken->cbBuffer;
+
+	s = Stream_New(nullptr, packetSize);
+
+	if (!s)
+		return FALSE;
+
+	Stream_Write_UINT16(s, PKT_TYPE_EXTENDED_AUTH_MSG); /* Type (2 bytes) */
+	Stream_Write_UINT16(s, 0);                          /* Reserved (2 bytes) */
+	Stream_Write_UINT32(s, packetSize);                 /* PacketLength (4 bytes) */
+	Stream_Write_UINT32(s, ERROR_SUCCESS);              /* Error code */
+	Stream_Write_UINT16(s, (UINT16)authToken->cbBuffer);
+	Stream_Write(s, authToken->pvBuffer, authToken->cbBuffer);
+
+	Stream_SealLength(s);
+	status = rdg_write_packet(rdg, s);
+	Stream_Free(s, TRUE);
+
+	return status;
+}
+
+WINPR_ATTR_NODISCARD
 static BOOL rdg_send_tunnel_request(rdpRdg* rdg)
 {
-	wStream* s;
-	BOOL status;
+	wStream* s = nullptr;
+	BOOL status = FALSE;
 	UINT32 packetSize = 16;
 	UINT16 fieldsPresent = 0;
-	WCHAR* PAACookie = NULL;
-	int PAACookieLen = 0;
-	const UINT32 capabilities = HTTP_CAPABILITY_TYPE_QUAR_SOH |
-	                            HTTP_CAPABILITY_MESSAGING_CONSENT_SIGN |
-	                            HTTP_CAPABILITY_MESSAGING_SERVICE_MSG;
+	WCHAR* PAACookie = nullptr;
+	size_t PAACookieLen = 0;
+	UINT32 capabilities = HTTP_CAPABILITY_TYPE_QUAR_SOH | HTTP_CAPABILITY_MESSAGING_CONSENT_SIGN |
+	                      HTTP_CAPABILITY_MESSAGING_SERVICE_MSG;
+
+#if defined(WITH_RDPEUDP)
+	if (freerdp_settings_get_bool(rdg->context->settings, FreeRDP_SupportMultitransport) &&
+	    freerdp_settings_get_bool(rdg->context->settings, FreeRDP_SupportMultitransportUdp) &&
+	    freerdp_settings_get_bool(rdg->context->settings, FreeRDP_GatewayUdpTransport) &&
+	    (freerdp_settings_get_uint32(rdg->context->settings, FreeRDP_ProxyType) == PROXY_TYPE_NONE))
+	{
+		capabilities |= HTTP_CAPABILITY_UDP_TRANSPORT;
+	}
+#endif
 
 	if (rdg->extAuth == HTTP_EXTENDED_AUTH_PAA)
 	{
-		PAACookieLen =
-		    ConvertToUnicode(CP_UTF8, 0, rdg->settings->GatewayAccessToken, -1, &PAACookie, 0);
+		PAACookie =
+		    ConvertUtf8ToWCharAlloc(rdg->context->settings->GatewayAccessToken, &PAACookieLen);
 
-		if (!PAACookie || (PAACookieLen < 0) || (PAACookieLen > UINT16_MAX / 2))
-		{
-			free(PAACookie);
-			return FALSE;
-		}
+		if (!PAACookie || (PAACookieLen > UINT16_MAX / sizeof(WCHAR)))
+			goto fail;
 
-		packetSize += 2 + (UINT32)PAACookieLen * sizeof(WCHAR);
+		PAACookieLen += 1; /* include \0 */
+		packetSize += 2 + (UINT32)(PAACookieLen) * sizeof(WCHAR);
 		fieldsPresent = HTTP_TUNNEL_PACKET_FIELD_PAA_COOKIE;
 	}
 
-	s = Stream_New(NULL, packetSize);
+	s = Stream_New(nullptr, packetSize);
 
 	if (!s)
-	{
-		free(PAACookie);
-		return FALSE;
-	}
+		goto fail;
 
 	Stream_Write_UINT16(s, PKT_TYPE_TUNNEL_CREATE); /* Type (2 bytes) */
 	Stream_Write_UINT16(s, 0);                      /* Reserved (2 bytes) */
@@ -1020,14 +692,17 @@ static BOOL rdg_send_tunnel_request(rdpRdg* rdg)
 
 	if (PAACookie)
 	{
-		Stream_Write_UINT16(s, (UINT16)PAACookieLen * 2); /* PAA cookie string length */
-		Stream_Write_UTF16_String(s, PAACookie, (size_t)PAACookieLen);
+		Stream_Write_UINT16(s, (UINT16)PAACookieLen * sizeof(WCHAR)); /* PAA cookie string length */
+		if (!Stream_Write_UTF16_String(s, PAACookie, PAACookieLen))
+			goto fail;
 	}
 
 	Stream_SealLength(s);
 	status = rdg_write_packet(rdg, s);
+
+fail:
 	Stream_Free(s, TRUE);
-	free(PAACookie);
+	winpr_znfree(PAACookie, PAACookie ? PAACookieLen * sizeof(WCHAR) : 0);
 
 	if (status)
 	{
@@ -1037,75 +712,81 @@ static BOOL rdg_send_tunnel_request(rdpRdg* rdg)
 	return status;
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL rdg_send_tunnel_authorization(rdpRdg* rdg)
 {
-	wStream* s;
-	BOOL status;
-	WCHAR* clientName = NULL;
-	UINT32 packetSize;
-	int clientNameLen =
-	    ConvertToUnicode(CP_UTF8, 0, rdg->settings->ClientHostname, -1, &clientName, 0);
+	wStream* s = nullptr;
+	BOOL status = FALSE;
+	WINPR_ASSERT(rdg);
+	size_t clientNameLen = 0;
+	WCHAR* clientName = freerdp_settings_get_string_as_utf16(
+	    rdg->context->settings, FreeRDP_ClientHostname, &clientNameLen);
 
-	if (!clientName || (clientNameLen < 0) || (clientNameLen > UINT16_MAX / 2))
-	{
-		free(clientName);
-		return FALSE;
-	}
+	clientNameLen++; // length including terminating '\0'
 
-	packetSize = 12 + (UINT32)clientNameLen * sizeof(WCHAR);
-	s = Stream_New(NULL, packetSize);
+	const size_t packetSize = 12ull + clientNameLen * sizeof(WCHAR);
+	if (!clientName || (clientNameLen >= UINT16_MAX / sizeof(WCHAR)) || (packetSize > UINT32_MAX))
+		goto fail;
+
+	s = Stream_New(nullptr, packetSize);
 
 	if (!s)
-	{
-		free(clientName);
-		return FALSE;
-	}
+		goto fail;
 
-	Stream_Write_UINT16(s, PKT_TYPE_TUNNEL_AUTH);      /* Type (2 bytes) */
-	Stream_Write_UINT16(s, 0);                         /* Reserved (2 bytes) */
-	Stream_Write_UINT32(s, packetSize);                /* PacketLength (4 bytes) */
-	Stream_Write_UINT16(s, 0);                         /* FieldsPresent (2 bytes) */
-	Stream_Write_UINT16(s, (UINT16)clientNameLen * 2); /* Client name string length */
-	Stream_Write_UTF16_String(s, clientName, (size_t)clientNameLen);
+	Stream_Write_UINT16(s, PKT_TYPE_TUNNEL_AUTH);                  /* Type (2 bytes) */
+	Stream_Write_UINT16(s, 0);                                     /* Reserved (2 bytes) */
+	Stream_Write_UINT32(s, (UINT32)packetSize);                    /* PacketLength (4 bytes) */
+	Stream_Write_UINT16(s, 0);                                     /* FieldsPresent (2 bytes) */
+	Stream_Write_UINT16(s, (UINT16)clientNameLen * sizeof(WCHAR)); /* Client name string length */
+	if (!Stream_Write_UTF16_String(s, clientName, clientNameLen))
+		goto fail;
 	Stream_SealLength(s);
 	status = rdg_write_packet(rdg, s);
+
+fail:
 	Stream_Free(s, TRUE);
 	free(clientName);
 
 	if (status)
-	{
 		rdg->state = RDG_CLIENT_STATE_TUNNEL_AUTHORIZE;
-	}
 
 	return status;
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL rdg_send_channel_create(rdpRdg* rdg)
 {
-	wStream* s = NULL;
+	wStream* s = nullptr;
 	BOOL status = FALSE;
-	WCHAR* serverName = NULL;
-	int serverNameLen =
-	    ConvertToUnicode(CP_UTF8, 0, rdg->settings->ServerHostname, -1, &serverName, 0);
-	UINT32 packetSize = 16 + ((UINT32)serverNameLen) * 2;
+	WCHAR* serverName = nullptr;
+	size_t serverNameLen = 0;
 
-	if ((serverNameLen < 0) || (serverNameLen > UINT16_MAX / 2))
+	WINPR_ASSERT(rdg);
+	serverName = freerdp_settings_get_string_as_utf16(rdg->context->settings,
+	                                                  FreeRDP_ServerHostname, &serverNameLen);
+
+	serverNameLen++; // length including terminating '\0'
+	const size_t packetSize = 16ull + serverNameLen * sizeof(WCHAR);
+	if (!serverName || (serverNameLen >= UINT16_MAX / sizeof(WCHAR)) || (packetSize > UINT32_MAX))
 		goto fail;
 
-	s = Stream_New(NULL, packetSize);
+	s = Stream_New(nullptr, packetSize);
 
 	if (!s)
 		goto fail;
 
 	Stream_Write_UINT16(s, PKT_TYPE_CHANNEL_CREATE); /* Type (2 bytes) */
 	Stream_Write_UINT16(s, 0);                       /* Reserved (2 bytes) */
-	Stream_Write_UINT32(s, packetSize);              /* PacketLength (4 bytes) */
+	Stream_Write_UINT32(s, (UINT32)packetSize);      /* PacketLength (4 bytes) */
 	Stream_Write_UINT8(s, 1);                        /* Number of resources. (1 byte) */
 	Stream_Write_UINT8(s, 0);                        /* Number of alternative resources (1 byte) */
-	Stream_Write_UINT16(s, (UINT16)rdg->settings->ServerPort); /* Resource port (2 bytes) */
-	Stream_Write_UINT16(s, 3);                                 /* Protocol number (2 bytes) */
-	Stream_Write_UINT16(s, (UINT16)serverNameLen * 2);
-	Stream_Write_UTF16_String(s, serverName, (size_t)serverNameLen);
+	Stream_Write_UINT16(s,
+	                    (UINT16)rdg->context->settings->ServerPort); /* Resource port (2 bytes) */
+	Stream_Write_UINT16(s, 3);                                       /* Protocol number (2 bytes) */
+	Stream_Write_UINT16(s, (UINT16)serverNameLen * sizeof(WCHAR));
+	if (!Stream_Write_UTF16_String(s, serverName, serverNameLen))
+		goto fail;
+
 	Stream_SealLength(s);
 	status = rdg_write_packet(rdg, s);
 fail:
@@ -1118,24 +799,25 @@ fail:
 	return status;
 }
 
-static BOOL rdg_set_ntlm_auth_header(rdpNtlm* ntlm, HttpRequest* request)
+WINPR_ATTR_NODISCARD
+static BOOL rdg_set_auth_header(rdpCredsspAuth* auth, HttpRequest* request)
 {
-	const SecBuffer* ntlmToken = ntlm_client_get_output_buffer(ntlm);
-	char* base64NtlmToken = NULL;
+	const SecBuffer* authToken = credssp_auth_get_output_buffer(auth);
+	char* base64AuthToken = nullptr;
 
-	if (ntlmToken)
+	if (authToken)
 	{
-		if (ntlmToken->cbBuffer > INT_MAX)
+		if (authToken->cbBuffer > INT_MAX)
 			return FALSE;
 
-		base64NtlmToken = crypto_base64_encode(ntlmToken->pvBuffer, (int)ntlmToken->cbBuffer);
+		base64AuthToken = crypto_base64_encode(authToken->pvBuffer, authToken->cbBuffer);
 	}
 
-	if (base64NtlmToken)
+	if (base64AuthToken)
 	{
-		BOOL rc = http_request_set_auth_scheme(request, "NTLM") &&
-		          http_request_set_auth_param(request, base64NtlmToken);
-		free(base64NtlmToken);
+		BOOL rc = http_request_set_auth_scheme(request, credssp_auth_pkg_name(auth)) &&
+		          http_request_set_auth_param(request, base64AuthToken);
+		free(base64AuthToken);
 
 		if (!rc)
 			return FALSE;
@@ -1144,32 +826,42 @@ static BOOL rdg_set_ntlm_auth_header(rdpNtlm* ntlm, HttpRequest* request)
 	return TRUE;
 }
 
+WINPR_ATTR_MALLOC(Stream_Free, 1)
 static wStream* rdg_build_http_request(rdpRdg* rdg, const char* method,
                                        TRANSFER_ENCODING transferEncoding)
 {
-	wStream* s = NULL;
-	HttpRequest* request = NULL;
-	const char* uri;
+	wStream* s = nullptr;
+	HttpRequest* request = nullptr;
+	const char* uri = nullptr;
 
 	if (!rdg || !method)
-		return NULL;
+		return nullptr;
 
 	uri = http_context_get_uri(rdg->http);
 	request = http_request_new();
 
 	if (!request)
-		return NULL;
+		return nullptr;
 
 	if (!http_request_set_method(request, method) || !http_request_set_uri(request, uri))
 		goto out;
 
-	if (rdg->ntlm)
+	if (rdg->auth)
 	{
-		if (!rdg_set_ntlm_auth_header(rdg->ntlm, request))
+		if (!rdg_set_auth_header(rdg->auth, request))
 			goto out;
 	}
 
-		http_request_set_transfer_encoding(request, transferEncoding);
+	else if (rdg->extAuth == HTTP_EXTENDED_AUTH_BEARER)
+	{
+		if (!http_request_set_auth_scheme(request, "Bearer"))
+			goto out;
+		if (!http_request_set_auth_param(request, rdg->context->settings->GatewayHttpExtAuthBearer))
+			goto out;
+	}
+
+	if (!http_request_set_transfer_encoding(request, transferEncoding))
+		goto out;
 
 	s = http_request_write(rdg->http, request);
 out:
@@ -1181,100 +873,101 @@ out:
 	return s;
 }
 
-static BOOL rdg_handle_ntlm_challenge(rdpNtlm* ntlm, HttpResponse* response)
+WINPR_ATTR_NODISCARD
+static BOOL rdg_recv_auth_token(wLog* log, rdpCredsspAuth* auth, HttpResponse* response,
+                                BOOL* pHaveToken)
 {
-	BOOL continueNeeded = FALSE;
-	size_t len;
-	const char* token64 = NULL;
-	int ntlmTokenLength = 0;
-	BYTE* ntlmTokenData = NULL;
-	long StatusCode;
+	size_t len = 0;
+	size_t authTokenLength = 0;
+	BYTE* authTokenData = nullptr;
+	SecBuffer authToken = WINPR_C_ARRAY_INIT;
+	int rc = 0;
 
-	if (!ntlm || !response)
+	WINPR_ASSERT(pHaveToken);
+	*pHaveToken = FALSE;
+
+	if (!auth || !response)
 		return FALSE;
 
-	StatusCode = http_response_get_status_code(response);
-
-	if (StatusCode != HTTP_STATUS_DENIED)
+	const UINT16 StatusCode = http_response_get_status_code(response);
+	switch (StatusCode)
 	{
-		WLog_DBG(TAG, "Unexpected NTLM challenge HTTP status: %ld", StatusCode);
-		return FALSE;
+		case HTTP_STATUS_DENIED:
+		case HTTP_STATUS_OK:
+		case HTTP_STATUS_SWITCH_PROTOCOLS:
+			break;
+		default:
+			http_response_log_error_status(log, WLOG_WARN, response);
+			return FALSE;
 	}
 
-	token64 = http_response_get_auth_token(response, "NTLM");
-
+	const char* token64 = http_response_get_auth_token(response, credssp_auth_pkg_name(auth));
 	if (!token64)
-		return FALSE;
+	{
+		/* Not an error in itself: the server may complete the authentication without returning
+		 * a final token. The caller decides what that means from the HTTP status. */
+		return TRUE;
+	}
+
+	*pHaveToken = TRUE;
 
 	len = strlen(token64);
 
-	if (len > INT_MAX)
-		return FALSE;
+	crypto_base64_decode(token64, len, &authTokenData, &authTokenLength);
 
-	crypto_base64_decode(token64, (int)len, &ntlmTokenData, &ntlmTokenLength);
-
-	if (ntlmTokenLength < 0)
+	if (authTokenLength && authTokenData && (authTokenLength <= UINT32_MAX))
 	{
-		free(ntlmTokenData);
-		return FALSE;
+		authToken.pvBuffer = authTokenData;
+		authToken.cbBuffer = (UINT32)authTokenLength;
+		credssp_auth_take_input_buffer(auth, &authToken);
 	}
+	else
+		free(authTokenData);
 
-	if (ntlmTokenData && ntlmTokenLength)
-	{
-		if (!ntlm_client_set_input_buffer(ntlm, FALSE, ntlmTokenData, (size_t)ntlmTokenLength))
-			return FALSE;
-	}
-
-	if (!ntlm_authenticate(ntlm, &continueNeeded))
-		return FALSE;
-
-	if (continueNeeded)
-		return FALSE;
-
-	return TRUE;
+	rc = credssp_auth_authenticate(auth);
+	return (rc >= 0);
 }
 
-static BOOL rdg_skip_seed_payload(rdpTls* tls, SSIZE_T lastResponseLength,
+WINPR_ATTR_NODISCARD
+static BOOL rdg_skip_seed_payload(rdpContext* context, rdpTls* tls, size_t lastResponseLength,
                                   rdg_http_encoding_context* transferEncoding)
 {
-	BYTE seed_payload[10];
-	const size_t size = sizeof(seed_payload);
-
-	assert(size < SSIZE_MAX);
-
 	/* Per [MS-TSGU] 3.3.5.1 step 4, after final OK response RDG server sends
 	 * random "seed" payload of limited size. In practice it's 10 bytes.
 	 */
-	if (lastResponseLength < (SSIZE_T)size)
+	const size_t size = 10;
+	if (lastResponseLength < size)
 	{
-		if (!rdg_read_all(tls, seed_payload, size - lastResponseLength, transferEncoding))
-		{
+		wStream* s = Stream_New(nullptr, size);
+		if (!s)
 			return FALSE;
-		}
+		const BOOL rc = rdg_read_all(context, tls, s, size - lastResponseLength, transferEncoding);
+		Stream_Free(s, TRUE);
+		return rc;
 	}
 
 	return TRUE;
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL rdg_process_handshake_response(rdpRdg* rdg, wStream* s)
 {
-	UINT32 errorCode;
-	UINT16 serverVersion, extendedAuth;
-	BYTE verMajor, verMinor;
-	const char* error;
-	WLog_DBG(TAG, "Handshake response received");
+	UINT32 errorCode = 0;
+	UINT16 serverVersion = 0;
+	UINT16 extendedAuth = 0;
+	BYTE verMajor = 0;
+	BYTE verMinor = 0;
+	const char* error = nullptr;
+	char buffer[256] = WINPR_C_ARRAY_INIT;
+	WLog_Print(rdg->log, WLOG_DEBUG, "Handshake response received");
 
 	if (rdg->state != RDG_CLIENT_STATE_HANDSHAKE)
 	{
 		return FALSE;
 	}
 
-	if (Stream_GetRemainingLength(s) < 10)
-	{
-		WLog_ERR(TAG, "[%s] Short packet %" PRIuz ", expected 10", __FUNCTION__,
-		         Stream_GetRemainingLength(s));
+	if (!Stream_CheckAndLogRequiredLengthWLog(rdg->log, s, 10))
 		return FALSE;
-	}
 
 	Stream_Read_UINT32(s, errorCode);
 	Stream_Read_UINT8(s, verMajor);
@@ -1282,21 +975,26 @@ static BOOL rdg_process_handshake_response(rdpRdg* rdg, wStream* s)
 	Stream_Read_UINT16(s, serverVersion);
 	Stream_Read_UINT16(s, extendedAuth);
 	error = rpc_error_to_string(errorCode);
-	WLog_DBG(TAG,
-	         "errorCode=%s, verMajor=%" PRId8 ", verMinor=%" PRId8 ", serverVersion=%" PRId16
-	         ", extendedAuth=%s",
-	         error, verMajor, verMinor, serverVersion, extended_auth_to_string(extendedAuth));
+	WLog_Print(rdg->log, WLOG_DEBUG,
+	           "errorCode=%s, verMajor=%" PRId8 ", verMinor=%" PRId8 ", serverVersion=%" PRId16
+	           ", extendedAuth=%s",
+	           error, verMajor, verMinor, serverVersion,
+	           extended_auth_to_string(extendedAuth, buffer, sizeof(buffer)));
 
-	if (FAILED(errorCode))
+	if (FAILED((HRESULT)errorCode))
 	{
-		WLog_ERR(TAG, "Handshake error %s", error);
+		WLog_Print(rdg->log, WLOG_ERROR, "Handshake error %s", error);
 		freerdp_set_last_error_log(rdg->context, errorCode);
 		return FALSE;
 	}
 
+	if (rdg->extAuth == HTTP_EXTENDED_AUTH_SSPI_NTLM)
+		return rdg_send_extauth_sspi(rdg);
+
 	return rdg_send_tunnel_request(rdg);
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL rdg_process_tunnel_response_optional(rdpRdg* rdg, wStream* s, UINT16 fieldsPresent)
 {
 	if (fieldsPresent & HTTP_TUNNEL_RESPONSE_FIELD_TUNNEL_ID)
@@ -1304,24 +1002,23 @@ static BOOL rdg_process_tunnel_response_optional(rdpRdg* rdg, wStream* s, UINT16
 		/* Seek over tunnelId (4 bytes) */
 		if (!Stream_SafeSeek(s, 4))
 		{
-			WLog_ERR(TAG, "[%s] Short tunnelId, got %" PRIuz ", expected 4", __FUNCTION__,
-			         Stream_GetRemainingLength(s));
+			WLog_Print(rdg->log, WLOG_ERROR, "Short tunnelId, got %" PRIuz ", expected 4",
+			           Stream_GetRemainingLength(s));
 			return FALSE;
 		}
 	}
 
 	if (fieldsPresent & HTTP_TUNNEL_RESPONSE_FIELD_CAPS)
 	{
-		UINT32 caps;
-		if (Stream_GetRemainingLength(s) < 4)
-		{
-			WLog_ERR(TAG, "[%s] Short capsFlags, got %" PRIuz ", expected 4", __FUNCTION__,
-			         Stream_GetRemainingLength(s));
+		UINT32 caps = 0;
+		char buffer[256] = WINPR_C_ARRAY_INIT;
+		if (!Stream_CheckAndLogRequiredLengthWLog(rdg->log, s, 4))
 			return FALSE;
-		}
 
 		Stream_Read_UINT32(s, caps);
-		WLog_DBG(TAG, "capabilities=%s", capabilities_enum_to_string(caps));
+		rdg->udpSupported = (caps & HTTP_CAPABILITY_UDP_TRANSPORT) != 0;
+		WLog_Print(rdg->log, WLOG_DEBUG, "capabilities=%s",
+		           capabilities_enum_to_string(caps, buffer, sizeof(buffer)));
 	}
 
 	if (fieldsPresent & HTTP_TUNNEL_RESPONSE_FIELD_SOH_REQ)
@@ -1329,32 +1026,32 @@ static BOOL rdg_process_tunnel_response_optional(rdpRdg* rdg, wStream* s, UINT16
 		/* Seek over nonce (20 bytes) */
 		if (!Stream_SafeSeek(s, 20))
 		{
-			WLog_ERR(TAG, "[%s] Short nonce, got %" PRIuz ", expected 20", __FUNCTION__,
-			         Stream_GetRemainingLength(s));
+			WLog_Print(rdg->log, WLOG_ERROR, "Short nonce, got %" PRIuz ", expected 20",
+			           Stream_GetRemainingLength(s));
 			return FALSE;
 		}
 
 		/* Read serverCert */
-		if (!rdg_read_http_unicode_string(s, NULL, NULL))
+		if (!rdg_read_http_unicode_string(rdg->log, s, nullptr, nullptr))
 		{
-			WLog_ERR(TAG, "[%s] Failed to read server certificate", __FUNCTION__);
+			WLog_Print(rdg->log, WLOG_ERROR, "Failed to read server certificate");
 			return FALSE;
 		}
 	}
 
 	if (fieldsPresent & HTTP_TUNNEL_RESPONSE_FIELD_CONSENT_MSG)
 	{
-		const WCHAR* msg;
-		UINT16 msgLenBytes;
+		const WCHAR* msg = nullptr;
+		UINT16 msgLenBytes = 0;
 		rdpContext* context = rdg->context;
 
-		assert(context);
-		assert(context->instance);
+		WINPR_ASSERT(context);
+		WINPR_ASSERT(context->instance);
 
 		/* Read message string and invoke callback */
-		if (!rdg_read_http_unicode_string(s, &msg, &msgLenBytes))
+		if (!rdg_read_http_unicode_string(rdg->log, s, &msg, &msgLenBytes))
 		{
-			WLog_ERR(TAG, "[%s] Failed to read consent message", __FUNCTION__);
+			WLog_Print(rdg->log, WLOG_ERROR, "Failed to read consent message");
 			return FALSE;
 		}
 
@@ -1365,36 +1062,36 @@ static BOOL rdg_process_tunnel_response_optional(rdpRdg* rdg, wStream* s, UINT16
 	return TRUE;
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL rdg_process_tunnel_response(rdpRdg* rdg, wStream* s)
 {
-	UINT16 serverVersion, fieldsPresent;
-	UINT32 errorCode;
-	const char* error;
-	WLog_DBG(TAG, "Tunnel response received");
+	UINT16 serverVersion = 0;
+	UINT16 fieldsPresent = 0;
+	UINT32 errorCode = 0;
+	const char* error = nullptr;
+	char buffer[256] = WINPR_C_ARRAY_INIT;
+	WLog_Print(rdg->log, WLOG_DEBUG, "Tunnel response received");
 
 	if (rdg->state != RDG_CLIENT_STATE_TUNNEL_CREATE)
 	{
 		return FALSE;
 	}
 
-	if (Stream_GetRemainingLength(s) < 10)
-	{
-		WLog_ERR(TAG, "[%s] Short packet %" PRIuz ", expected 10", __FUNCTION__,
-		         Stream_GetRemainingLength(s));
+	if (!Stream_CheckAndLogRequiredLengthWLog(rdg->log, s, 10))
 		return FALSE;
-	}
 
 	Stream_Read_UINT16(s, serverVersion);
 	Stream_Read_UINT32(s, errorCode);
 	Stream_Read_UINT16(s, fieldsPresent);
 	Stream_Seek_UINT16(s); /* reserved */
 	error = rpc_error_to_string(errorCode);
-	WLog_DBG(TAG, "serverVersion=%" PRId16 ", errorCode=%s, fieldsPresent=%s", serverVersion, error,
-	         tunnel_response_fields_present_to_string(fieldsPresent));
+	WLog_Print(rdg->log, WLOG_DEBUG, "serverVersion=%" PRId16 ", errorCode=%s, fieldsPresent=%s",
+	           serverVersion, error,
+	           tunnel_response_fields_present_to_string(fieldsPresent, buffer, sizeof(buffer)));
 
-	if (FAILED(errorCode))
+	if (FAILED((HRESULT)errorCode))
 	{
-		WLog_ERR(TAG, "Tunnel creation error %s", error);
+		WLog_Print(rdg->log, WLOG_ERROR, "Tunnel creation error %s", error);
 		freerdp_set_last_error_log(rdg->context, errorCode);
 		return FALSE;
 	}
@@ -1405,93 +1102,248 @@ static BOOL rdg_process_tunnel_response(rdpRdg* rdg, wStream* s)
 	return rdg_send_tunnel_authorization(rdg);
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL rdg_process_tunnel_authorization_response(rdpRdg* rdg, wStream* s)
 {
-	UINT32 errorCode;
-	UINT16 fieldsPresent;
-	const char* error;
-	WLog_DBG(TAG, "Tunnel authorization received");
+	UINT32 errorCode = 0;
+	UINT16 fieldsPresent = 0;
+	const char* error = nullptr;
+	char buffer[256] = WINPR_C_ARRAY_INIT;
+	WLog_Print(rdg->log, WLOG_DEBUG, "Tunnel authorization received");
 
 	if (rdg->state != RDG_CLIENT_STATE_TUNNEL_AUTHORIZE)
 	{
 		return FALSE;
 	}
 
-	if (Stream_GetRemainingLength(s) < 8)
-	{
-		WLog_ERR(TAG, "[%s] Short packet %" PRIuz ", expected 8", __FUNCTION__,
-		         Stream_GetRemainingLength(s));
+	if (!Stream_CheckAndLogRequiredLengthWLog(rdg->log, s, 8))
 		return FALSE;
-	}
 
 	Stream_Read_UINT32(s, errorCode);
 	Stream_Read_UINT16(s, fieldsPresent);
 	Stream_Seek_UINT16(s); /* reserved */
 	error = rpc_error_to_string(errorCode);
-	WLog_DBG(TAG, "errorCode=%s, fieldsPresent=%s", error,
-	         tunnel_authorization_response_fields_present_to_string(fieldsPresent));
+	WLog_Print(rdg->log, WLOG_DEBUG, "errorCode=%s, fieldsPresent=%s", error,
+	           tunnel_authorization_response_fields_present_to_string(fieldsPresent, buffer,
+	                                                                  sizeof(buffer)));
 
-	if (FAILED(errorCode))
+	/* [MS-TSGU] 3.7.5.2.7 */
+	if (errorCode != S_OK && errorCode != E_PROXY_QUARANTINE_ACCESSDENIED)
 	{
-		WLog_ERR(TAG, "Tunnel authorization error %s", error);
+		WLog_Print(rdg->log, WLOG_ERROR, "Tunnel authorization error %s", error);
 		freerdp_set_last_error_log(rdg->context, errorCode);
 		return FALSE;
+	}
+
+	if (fieldsPresent & HTTP_TUNNEL_AUTH_RESPONSE_FIELD_REDIR_FLAGS)
+	{
+		UINT32 redirFlags = 0;
+		if (!Stream_CheckAndLogRequiredLengthWLog(rdg->log, s, 4))
+			return FALSE;
+		Stream_Read_UINT32(s, redirFlags);
+
+		rdpContext* context = rdg->context;
+		if (!utils_apply_gateway_policy(rdg->log, context, redirFlags, "RDG"))
+			return FALSE;
+	}
+
+	if (fieldsPresent & HTTP_TUNNEL_AUTH_RESPONSE_FIELD_IDLE_TIMEOUT)
+	{
+		UINT32 idleTimeout = 0;
+		if (!Stream_CheckAndLogRequiredLengthWLog(rdg->log, s, 4))
+			return FALSE;
+		Stream_Read_UINT32(s, idleTimeout);
+		WLog_Print(rdg->log, WLOG_DEBUG, "[IDLE_TIMEOUT] idleTimeout=%" PRIu32 ": TODO: unused",
+		           idleTimeout);
+	}
+
+	if (fieldsPresent & HTTP_TUNNEL_AUTH_RESPONSE_FIELD_SOH_RESPONSE)
+	{
+		UINT16 cbLen = 0;
+		if (!Stream_CheckAndLogRequiredLengthWLog(rdg->log, s, 2))
+			return FALSE;
+		Stream_Read_UINT16(s, cbLen);
+
+		WLog_Print(rdg->log, WLOG_DEBUG, "[SOH_RESPONSE] cbLen=%" PRIu16 ": TODO: unused", cbLen);
+		if (!Stream_CheckAndLogRequiredLengthWLog(rdg->log, s, cbLen))
+			return FALSE;
+		Stream_Seek(s, cbLen);
 	}
 
 	return rdg_send_channel_create(rdg);
 }
 
+WINPR_ATTR_NODISCARD
+static BOOL rdg_process_extauth_sspi(rdpRdg* rdg, wStream* s)
+{
+	INT32 errorCode = 0;
+	UINT16 authBlobLen = 0;
+	SecBuffer authToken = WINPR_C_ARRAY_INIT;
+	BYTE* authTokenData = nullptr;
+
+	WINPR_ASSERT(rdg);
+
+	if (rdg->state != RDG_CLIENT_STATE_HANDSHAKE)
+	{
+		return FALSE;
+	}
+
+	/* rdpRdg::auth only exists for (and until the end of) the SSPI_NTLM exchange */
+	if ((rdg->extAuth != HTTP_EXTENDED_AUTH_SSPI_NTLM) || !rdg->auth)
+	{
+		char buffer[256] = WINPR_C_ARRAY_INIT;
+		WLog_Print(rdg->log, WLOG_ERROR, "EXTAUTH_SSPI_NTLM but rdpRdg::extAuth=%s",
+		           extended_auth_to_string(rdg->extAuth, buffer, sizeof(buffer)));
+		return FALSE;
+	}
+
+	if (!Stream_CheckAndLogRequiredLengthWLog(rdg->log, s, 6))
+		return FALSE;
+
+	Stream_Read_INT32(s, errorCode);
+	Stream_Read_UINT16(s, authBlobLen);
+
+	if (errorCode != ERROR_SUCCESS)
+	{
+		WLog_Print(rdg->log, WLOG_ERROR, "EXTAUTH_SSPI_NTLM failed with error %s [0x%08X]",
+		           GetSecurityStatusString(errorCode), WINPR_CXX_COMPAT_CAST(UINT32, errorCode));
+		return FALSE;
+	}
+
+	if (authBlobLen == 0)
+	{
+		if (credssp_auth_is_complete(rdg->auth))
+		{
+			credssp_auth_free(rdg->auth);
+			rdg->auth = nullptr;
+			return rdg_send_tunnel_request(rdg);
+		}
+		return FALSE;
+	}
+
+	if (!Stream_CheckAndLogRequiredLengthWLog(rdg->log, s, authBlobLen))
+		return FALSE;
+
+	authTokenData = malloc(authBlobLen);
+	if (authTokenData == nullptr)
+		return FALSE;
+	Stream_Read(s, authTokenData, authBlobLen);
+
+	authToken.pvBuffer = authTokenData;
+	authToken.cbBuffer = authBlobLen;
+
+	credssp_auth_take_input_buffer(rdg->auth, &authToken);
+
+	if (credssp_auth_authenticate(rdg->auth) < 0)
+		return FALSE;
+
+	if (credssp_auth_have_output_token(rdg->auth))
+		return rdg_send_extauth_sspi(rdg);
+
+	return FALSE;
+}
+
+static void rdg_clear_udp_channel_info(rdpRdg* rdg)
+{
+	WINPR_ASSERT(rdg);
+	winpr_znfree(rdg->udpAuthnCookie, rdg->udpAuthnCookieLength);
+	rdg->udpAuthnCookie = nullptr;
+	rdg->udpAuthnCookieLength = 0;
+	rdg->udpPort = 0;
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL rdg_process_channel_response_optional(rdpRdg* rdg, wStream* s, UINT16 fieldsPresent)
+{
+	rdg_clear_udp_channel_info(rdg);
+
+	if ((fieldsPresent & HTTP_CHANNEL_RESPONSE_FIELD_CHANNELID) != 0)
+	{
+		if (!Stream_CheckAndLogRequiredLengthWLog(rdg->log, s, 4))
+			return FALSE;
+		const UINT32 channelId = Stream_Get_UINT32(s);
+		WLog_Print(rdg->log, WLOG_DEBUG, "Got channelId=%" PRIu32, channelId);
+	}
+	if ((fieldsPresent & HTTP_CHANNEL_RESPONSE_FIELD_UDPPORT) != 0)
+	{
+		if (!Stream_CheckAndLogRequiredLengthWLog(rdg->log, s, 2))
+			return FALSE;
+		rdg->udpPort = Stream_Get_UINT16(s);
+		WLog_Print(rdg->log, WLOG_DEBUG, "Got RDG UDP port=%" PRIu16, rdg->udpPort);
+	}
+	if ((fieldsPresent & HTTP_CHANNEL_RESPONSE_FIELD_AUTHNCOOKIE) != 0)
+	{
+		if (!Stream_CheckAndLogRequiredLengthWLog(rdg->log, s, 2))
+			return FALSE;
+		const UINT16 blobLen = Stream_Get_UINT16(s);
+		if (!Stream_CheckAndLogRequiredLengthWLog(rdg->log, s, blobLen))
+			return FALSE;
+		WLog_Print(rdg->log, WLOG_DEBUG, "Got RDG UDP authnCookie (%" PRIu16 " bytes)", blobLen);
+		if (blobLen > 0)
+		{
+			rdg->udpAuthnCookie = malloc(blobLen);
+			if (!rdg->udpAuthnCookie)
+				return FALSE;
+			Stream_Read(s, rdg->udpAuthnCookie, blobLen);
+			rdg->udpAuthnCookieLength = blobLen;
+		}
+	}
+
+	return TRUE;
+}
+
+WINPR_ATTR_NODISCARD
 static BOOL rdg_process_channel_response(rdpRdg* rdg, wStream* s)
 {
-	UINT16 fieldsPresent;
-	UINT32 errorCode;
-	const char* error;
-	WLog_DBG(TAG, "Channel response received");
+	UINT16 fieldsPresent = 0;
+	UINT32 errorCode = 0;
+	const char* error = nullptr;
+	char buffer[256] = WINPR_C_ARRAY_INIT;
+	WLog_Print(rdg->log, WLOG_DEBUG, "Channel response received");
 
 	if (rdg->state != RDG_CLIENT_STATE_CHANNEL_CREATE)
 	{
 		return FALSE;
 	}
 
-	if (Stream_GetRemainingLength(s) < 8)
-	{
-		WLog_ERR(TAG, "[%s] Short packet %" PRIuz ", expected 8", __FUNCTION__,
-		         Stream_GetRemainingLength(s));
+	if (!Stream_CheckAndLogRequiredLengthWLog(rdg->log, s, 8))
 		return FALSE;
-	}
 
 	Stream_Read_UINT32(s, errorCode);
 	Stream_Read_UINT16(s, fieldsPresent);
 	Stream_Seek_UINT16(s); /* reserved */
 	error = rpc_error_to_string(errorCode);
-	WLog_DBG(TAG, "channel response errorCode=%s, fieldsPresent=%s", error,
-	         channel_response_fields_present_to_string(fieldsPresent));
+	WLog_Print(rdg->log, WLOG_DEBUG, "channel response errorCode=%s, fieldsPresent=%s", error,
+	           channel_response_fields_present_to_string(fieldsPresent, buffer, sizeof(buffer)));
 
-	if (FAILED(errorCode))
+	if (errorCode != S_OK)
 	{
-		WLog_ERR(TAG, "channel response errorCode=%s, fieldsPresent=%s", error,
-		         channel_response_fields_present_to_string(fieldsPresent));
+		WLog_Print(
+		    rdg->log, WLOG_ERROR, "channel response errorCode=%s, fieldsPresent=%s", error,
+		    channel_response_fields_present_to_string(fieldsPresent, buffer, sizeof(buffer)));
 		freerdp_set_last_error_log(rdg->context, errorCode);
 		return FALSE;
 	}
 
+	if (!rdg_process_channel_response_optional(rdg, s, fieldsPresent))
+		return FALSE;
+
+	rdg->channelClosed = FALSE;
+	rdg->closeResponsePending = FALSE;
 	rdg->state = RDG_CLIENT_STATE_OPENED;
 	return TRUE;
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL rdg_process_packet(rdpRdg* rdg, wStream* s)
 {
 	BOOL status = TRUE;
-	UINT16 type;
-	UINT32 packetLength;
-	Stream_SetPosition(s, 0);
+	UINT16 type = 0;
+	UINT32 packetLength = 0;
+	Stream_ResetPosition(s);
 
-	if (Stream_GetRemainingLength(s) < 8)
-	{
-		WLog_ERR(TAG, "[%s] Short packet %" PRIuz ", expected 8", __FUNCTION__,
-		         Stream_GetRemainingLength(s));
+	if (!Stream_CheckAndLogRequiredLengthWLog(rdg->log, s, 8))
 		return FALSE;
-	}
 
 	Stream_Read_UINT16(s, type);
 	Stream_Seek_UINT16(s); /* reserved */
@@ -1499,8 +1351,8 @@ static BOOL rdg_process_packet(rdpRdg* rdg, wStream* s)
 
 	if (Stream_Length(s) < packetLength)
 	{
-		WLog_ERR(TAG, "[%s] Short packet %" PRIuz ", expected %" PRIuz, __FUNCTION__,
-		         Stream_Length(s), packetLength);
+		WLog_Print(rdg->log, WLOG_ERROR, "Short packet %" PRIuz ", expected %" PRIu32,
+		           Stream_Length(s), packetLength);
 		return FALSE;
 	}
 
@@ -1523,17 +1375,34 @@ static BOOL rdg_process_packet(rdpRdg* rdg, wStream* s)
 			break;
 
 		case PKT_TYPE_DATA:
-			WLog_ERR(TAG, "[%s] Unexpected packet type DATA", __FUNCTION__);
-			return FALSE;
+			WLog_Print(rdg->log, WLOG_ERROR, "Unexpected packet type DATA");
+			status = FALSE;
+			break;
+
+		case PKT_TYPE_EXTENDED_AUTH_MSG:
+			status = rdg_process_extauth_sspi(rdg, s);
+			break;
+
+		default:
+			WLog_Print(rdg->log, WLOG_ERROR, "PKG TYPE 0x%x not implemented", type);
+			status = FALSE;
+			break;
 	}
 
+	if (status)
+	{
+		const size_t rem = Stream_GetRemainingLength(s);
+		if (rem > 0)
+			WLog_Print(rdg->log, WLOG_WARN, "[%s] unparsed data detected: %" PRIuz " bytes",
+			           rdg_pkt_type_to_string(type), rem);
+	}
 	return status;
 }
 
 DWORD rdg_get_event_handles(rdpRdg* rdg, HANDLE* events, DWORD count)
 {
 	DWORD nCount = 0;
-	assert(rdg != NULL);
+	WINPR_ASSERT(rdg != nullptr);
 
 	if (rdg->tlsOut && rdg->tlsOut->bio)
 	{
@@ -1546,225 +1415,256 @@ DWORD rdg_get_event_handles(rdpRdg* rdg, HANDLE* events, DWORD count)
 			return 0;
 	}
 
-	if (!rdg->transferEncoding.isWebsocketTransport && rdg->tlsIn && rdg->tlsIn->bio)
-	{
-		if (events && (nCount < count))
-		{
-			BIO_get_event(rdg->tlsIn->bio, &events[nCount]);
-			nCount++;
-		}
-		else
-			return 0;
-	}
+	/* We just need the read event handle even in non-websocket mode. */
 
 	return nCount;
 }
 
-static BOOL rdg_get_gateway_credentials(rdpContext* context)
+WINPR_ATTR_NODISCARD
+static BOOL rdg_get_gateway_credentials(rdpContext* context, rdp_auth_reason reason)
 {
-	rdpSettings* settings = context->settings;
 	freerdp* instance = context->instance;
 
-	if (!settings->GatewayPassword || !settings->GatewayUsername ||
-	    !strlen(settings->GatewayPassword) || !strlen(settings->GatewayUsername))
+	auth_status rc = utils_authenticate_gateway(instance, reason);
+	switch (rc)
 	{
-		if (freerdp_shall_disconnect(instance))
+		case AUTH_SUCCESS:
+		case AUTH_SKIP:
+			return TRUE;
+		case AUTH_CANCELLED:
+			freerdp_set_last_error_log(instance->context, FREERDP_ERROR_CONNECT_CANCELLED);
 			return FALSE;
-
-		if (!instance->GatewayAuthenticate)
-		{
-			freerdp_set_last_error_log(context, FREERDP_ERROR_CONNECT_NO_OR_MISSING_CREDENTIALS);
+		case AUTH_NO_CREDENTIALS:
+			WLog_INFO(TAG, "No credentials provided - using nullptr identity");
+			return TRUE;
+		case AUTH_FAILED:
+		default:
 			return FALSE;
-		}
-		else
-		{
-			BOOL proceed =
-			    instance->GatewayAuthenticate(instance, &settings->GatewayUsername,
-			                                  &settings->GatewayPassword, &settings->GatewayDomain);
-
-			if (!proceed)
-			{
-				freerdp_set_last_error_log(context,
-				                           FREERDP_ERROR_CONNECT_NO_OR_MISSING_CREDENTIALS);
-				return FALSE;
-			}
-
-			if (settings->GatewayUseSameCredentials)
-			{
-				if (settings->GatewayUsername)
-				{
-					free(settings->Username);
-
-					if (!(settings->Username = _strdup(settings->GatewayUsername)))
-						return FALSE;
-				}
-
-				if (settings->GatewayDomain)
-				{
-					free(settings->Domain);
-
-					if (!(settings->Domain = _strdup(settings->GatewayDomain)))
-						return FALSE;
-				}
-
-				if (settings->GatewayPassword)
-				{
-					free(settings->Password);
-
-					if (!(settings->Password = _strdup(settings->GatewayPassword)))
-						return FALSE;
-				}
-			}
-		}
 	}
-
-	return TRUE;
 }
 
-static BOOL rdg_ntlm_init(rdpRdg* rdg, rdpTls* tls)
+WINPR_ATTR_NODISCARD
+static BOOL rdg_auth_init(rdpRdg* rdg, rdpTls* tls, TCHAR* authPkg)
 {
-	BOOL continueNeeded = FALSE;
 	rdpContext* context = rdg->context;
 	rdpSettings* settings = context->settings;
-	rdg->ntlm = ntlm_new();
+	SEC_WINNT_AUTH_IDENTITY identity = WINPR_C_ARRAY_INIT;
+	int rc = 0;
 
-	if (!rdg->ntlm)
+	rdg->auth = credssp_auth_new(context);
+	if (!rdg->auth)
 		return FALSE;
 
-	if (!rdg_get_gateway_credentials(context))
+	if (!credssp_auth_init(rdg->auth, authPkg, tls->Bindings))
 		return FALSE;
 
-	if (!ntlm_client_init(rdg->ntlm, TRUE, settings->GatewayUsername, settings->GatewayDomain,
-	                      settings->GatewayPassword, tls->Bindings))
-		return FALSE;
+	BOOL doSCLogon = freerdp_settings_get_bool(settings, FreeRDP_SmartcardLogon);
+	if (doSCLogon)
+	{
+		if (!smartcard_getCert(context, &rdg->smartcard, TRUE))
+			return FALSE;
 
-	if (!ntlm_client_make_spn(rdg->ntlm, _T("HTTP"), settings->GatewayHostname))
-		return FALSE;
+		if (!rdg_get_gateway_credentials(context, AUTH_SMARTCARD_PIN))
+			return FALSE;
+	}
+	else
+	{
+		if (!rdg_get_gateway_credentials(context, GW_AUTH_RDG))
+			return FALSE;
 
-	if (!ntlm_authenticate(rdg->ntlm, &continueNeeded))
-		return FALSE;
+		/* Auth callback might changed logon to smartcard so check again */
+		doSCLogon = freerdp_settings_get_bool(settings, FreeRDP_SmartcardLogon);
+		if (doSCLogon && !smartcard_getCert(context, &rdg->smartcard, TRUE))
+			return FALSE;
+	}
 
-	return continueNeeded;
+	SEC_WINNT_AUTH_IDENTITY* identityArg = &identity;
+	if (doSCLogon)
+	{
+		if (!identity_set_from_smartcard_hash(&identity, settings, FreeRDP_GatewayUsername,
+		                                      FreeRDP_GatewayDomain, FreeRDP_GatewayPassword,
+		                                      rdg->smartcard->sha1Hash,
+		                                      sizeof(rdg->smartcard->sha1Hash)))
+			return FALSE;
+	}
+	else
+	{
+		if (!identity_set_from_settings(&identity, settings, FreeRDP_GatewayUsername,
+		                                FreeRDP_GatewayDomain, FreeRDP_GatewayPassword))
+			return FALSE;
+
+		if (!settings->GatewayUsername)
+			identityArg = nullptr;
+	}
+
+	if (!credssp_auth_setup_client(rdg->auth, "HTTP", settings->GatewayHostname, identityArg,
+	                               rdg->smartcard ? rdg->smartcard->pkinitArgs : nullptr))
+	{
+		sspi_FreeAuthIdentity(&identity);
+		return FALSE;
+	}
+	sspi_FreeAuthIdentity(&identity);
+
+	credssp_auth_set_flags(rdg->auth, ISC_REQ_CONFIDENTIALITY | ISC_REQ_MUTUAL_AUTH);
+
+	rc = credssp_auth_authenticate(rdg->auth);
+	return (rc >= 0);
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL rdg_send_http_request(rdpRdg* rdg, rdpTls* tls, const char* method,
                                   TRANSFER_ENCODING transferEncoding)
 {
-	size_t sz;
-	wStream* s = NULL;
 	int status = -1;
-	s = rdg_build_http_request(rdg, method, transferEncoding);
+	wStream* s = rdg_build_http_request(rdg, method, transferEncoding);
 
 	if (!s)
 		return FALSE;
 
-	sz = Stream_Length(s);
-
-	if (sz <= INT_MAX)
-		status = tls_write_all(tls, Stream_Buffer(s), (int)sz);
+	const size_t sz = Stream_Length(s);
+	status = freerdp_tls_write_all(tls, Stream_Buffer(s), sz);
 
 	Stream_Free(s, TRUE);
 	return (status >= 0);
 }
 
-static BOOL rdg_tls_connect(rdpRdg* rdg, rdpTls* tls, const char* peerAddress, int timeout)
+WINPR_ATTR_NODISCARD
+static BOOL rdg_tls_connect(rdpRdg* rdg, rdpTls* tls, const char* peerAddress, UINT32 timeout)
 {
-	int sockfd = 0;
-	long status = 0;
-	BIO* socketBio = NULL;
-	BIO* bufferedBio = NULL;
-	rdpSettings* settings = rdg->settings;
-	const char* peerHostname = settings->GatewayHostname;
-	UINT16 peerPort = (UINT16)settings->GatewayPort;
-	const char *proxyUsername, *proxyPassword;
-	BOOL isProxyConnection =
-	    proxy_prepare(settings, &peerHostname, &peerPort, &proxyUsername, &proxyPassword);
+	WINPR_ASSERT(rdg);
+	WINPR_ASSERT(rdg->context);
+	WINPR_ASSERT(tls);
+	rdpSettings* settings = rdg->context->settings;
 
-	if (settings->GatewayPort > UINT16_MAX)
+	const char* peerHostname = freerdp_settings_get_string(settings, FreeRDP_GatewayHostname);
+	const UINT32 peerPort = freerdp_settings_get_uint32(settings, FreeRDP_GatewayPort);
+	if (peerPort > UINT16_MAX)
 		return FALSE;
 
-	sockfd = freerdp_tcp_connect(rdg->context, settings, peerAddress ? peerAddress : peerHostname,
-	                             peerPort, timeout);
-
-	if (sockfd < 0)
-	{
-		return FALSE;
-	}
-
-	socketBio = BIO_new(BIO_s_simple_socket());
-
-	if (!socketBio)
-	{
-		closesocket((SOCKET)sockfd);
-		return FALSE;
-	}
-
-	BIO_set_fd(socketBio, sockfd, BIO_CLOSE);
-	bufferedBio = BIO_new(BIO_s_buffered_socket());
-
-	if (!bufferedBio)
-	{
-		BIO_free_all(socketBio);
-		return FALSE;
-	}
-
-	bufferedBio = BIO_push(bufferedBio, socketBio);
-	status = BIO_set_nonblock(bufferedBio, TRUE);
-
-	if (isProxyConnection)
-	{
-		if (!proxy_connect(settings, bufferedBio, proxyUsername, proxyPassword,
-		                   settings->GatewayHostname, (UINT16)settings->GatewayPort))
-		{
-			BIO_free_all(bufferedBio);
-			return FALSE;
-		}
-	}
-
-	if (!status)
-	{
-		BIO_free_all(bufferedBio);
-		return FALSE;
-	}
-
-	tls->hostname = settings->GatewayHostname;
-	tls->port = (int)settings->GatewayPort;
+	tls->hostname = peerHostname;
+	tls->port = WINPR_ASSERTING_INT_CAST(UINT16, peerPort);
 	tls->isGatewayTransport = TRUE;
-	status = tls_connect(tls, bufferedBio);
-	if (status < 1)
-	{
-		rdpContext* context = rdg->context;
-		if (status < 0)
-		{
-			freerdp_set_last_error_if_not(context, FREERDP_ERROR_TLS_CONNECT_FAILED);
-		}
-		else
-		{
-			freerdp_set_last_error_if_not(context, FREERDP_ERROR_CONNECT_CANCELLED);
-		}
-
-		return FALSE;
-	}
-	return (status >= 1);
+	return utils_tls_connect(rdg->context, tls, rdg->log, peerAddress ? peerAddress : peerHostname,
+	                         tls->port, TRUE, timeout);
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL rdg_establish_data_connection(rdpRdg* rdg, rdpTls* tls, const char* method,
-                                          const char* peerAddress, int timeout, BOOL* rpcFallback)
+                                          const char* peerAddress, UINT32 timeout,
+                                          BOOL* rpcFallback, UINT16* httpStatus)
 {
-	HttpResponse* response = NULL;
-	long statusCode;
-	SSIZE_T bodyLength;
-	long StatusCode;
-	TRANSFER_ENCODING encoding;
-	BOOL isWebsocket;
+	char buffer[64] = WINPR_C_ARRAY_INIT;
+	HttpResponse* response = nullptr;
+	const BOOL isWebsocketMethod = (strcmp(method, RDG_METHOD_WEBSOCKET) == 0);
 
+	WINPR_ASSERT(httpStatus);
+	*httpStatus = 0;
 	if (!rdg_tls_connect(rdg, tls, peerAddress, timeout))
 		return FALSE;
 
+	WINPR_ASSERT(rpcFallback);
+	if (rdg->context->settings->GatewayHttpExtAuthBearer && rdg->extAuth == HTTP_EXTENDED_AUTH_NONE)
+		rdg->extAuth = HTTP_EXTENDED_AUTH_BEARER;
 	if (rdg->extAuth == HTTP_EXTENDED_AUTH_NONE)
 	{
-		if (!rdg_ntlm_init(rdg, tls))
+		if (!rdg_auth_init(rdg, tls, AUTH_PKG))
 			return FALSE;
+
+		if (!rdg_send_http_request(rdg, tls, method, TransferEncodingIdentity))
+			return FALSE;
+
+		response = http_response_recv(tls, TRUE);
+		/* MS RD Gateway seems to just terminate the tls connection without
+		 * sending an answer if it is not happy with the http request */
+		if (!response)
+		{
+			WLog_Print(rdg->log, WLOG_INFO, "RD Gateway HTTP transport broken.");
+			*rpcFallback = TRUE;
+			return FALSE;
+		}
+
+		(void)http_response_extract_cookies(response, rdg->http);
+
+		const UINT16 StatusCode = http_response_get_status_code(response);
+		*httpStatus = StatusCode;
+		switch (StatusCode)
+		{
+			case HTTP_STATUS_GONE:
+			case HTTP_STATUS_FORBIDDEN:
+			case HTTP_STATUS_NOT_FOUND:
+			{
+				WLog_Print(rdg->log, WLOG_INFO, "RD Gateway does not support HTTP transport.");
+				http_response_log_error_status(rdg->log, WLOG_DEBUG, response);
+				*rpcFallback = TRUE;
+
+				http_response_free(response);
+				return FALSE;
+			}
+			case HTTP_STATUS_OK:
+				break;
+
+			case HTTP_STATUS_DENIED:
+				http_response_log_error_status(rdg->log, WLOG_DEBUG, response);
+				break;
+
+			default:
+				http_response_log_error_status(rdg->log, WLOG_WARN, response);
+				break;
+		}
+
+		while (!credssp_auth_is_complete(rdg->auth))
+		{
+			BOOL haveToken = FALSE;
+
+			if (!rdg_recv_auth_token(rdg->log, rdg->auth, response, &haveToken))
+			{
+				http_response_free(response);
+				return FALSE;
+			}
+
+			if (!haveToken)
+			{
+				/* The server answered without an authentication token, so there is nothing left
+				 * to negotiate. If it still refuses the request the status handling below reports
+				 * that; otherwise the authentication succeeded as far as the transport is
+				 * concerned, and the security context freed just below is not needed any more.
+				 *
+				 * MS RD Gateway takes this path when it answers the last authentication request
+				 * with the WebSocket upgrade: an HTTP 101 response carries no WWW-Authenticate
+				 * header, so a mechanism still waiting for a final token, such as Kerberos waiting
+				 * for the AP_REP, never reports SEC_E_OK. */
+				WLog_Print(rdg->log, WLOG_DEBUG,
+				           "No authentication token in the response, ending the exchange");
+				break;
+			}
+
+			if (credssp_auth_have_output_token(rdg->auth))
+			{
+				http_response_free(response);
+
+				if (!rdg_send_http_request(rdg, tls, method, TransferEncodingIdentity))
+					return FALSE;
+
+				response = http_response_recv(tls, TRUE);
+				if (!response)
+				{
+					WLog_Print(rdg->log, WLOG_INFO, "RD Gateway HTTP transport broken.");
+					*rpcFallback = TRUE;
+					return FALSE;
+				}
+				*httpStatus = http_response_get_status_code(response);
+				(void)http_response_extract_cookies(response, rdg->http);
+			}
+			else
+				break; /* nothing more to send: do not re-parse the same response */
+		}
+		credssp_auth_free(rdg->auth);
+		rdg->auth = nullptr;
+	}
+	else
+	{
+		credssp_auth_free(rdg->auth);
+		rdg->auth = nullptr;
 
 		if (!rdg_send_http_request(rdg, tls, method, TransferEncodingIdentity))
 			return FALSE;
@@ -1772,101 +1672,89 @@ static BOOL rdg_establish_data_connection(rdpRdg* rdg, rdpTls* tls, const char* 
 		response = http_response_recv(tls, TRUE);
 
 		if (!response)
-			return FALSE;
-
-		StatusCode = http_response_get_status_code(response);
-
-		switch (StatusCode)
 		{
-			case HTTP_STATUS_NOT_FOUND:
-			{
-				WLog_INFO(TAG, "RD Gateway does not support HTTP transport.");
-				http_context_enable_websocket_upgrade(rdg->http, FALSE);
-
-				if (rpcFallback)
-					*rpcFallback = TRUE;
-
-				http_response_free(response);
-				return FALSE;
-			}
-			default:
-				break;
-		}
-
-		if (!rdg_handle_ntlm_challenge(rdg->ntlm, response))
-		{
-			http_response_free(response);
+			WLog_Print(rdg->log, WLOG_INFO, "RD Gateway HTTP transport broken.");
+			*rpcFallback = TRUE;
 			return FALSE;
 		}
-
-		http_response_free(response);
+		(void)http_response_extract_cookies(response, rdg->http);
 	}
 
-	if (!rdg_send_http_request(rdg, tls, method, TransferEncodingIdentity))
-		return FALSE;
+	const UINT16 statusCode = http_response_get_status_code(response);
+	*httpStatus = statusCode;
+	const size_t bodyLength = http_response_get_body_length(response);
+	const TRANSFER_ENCODING encoding = http_response_get_transfer_encoding(response);
+	const BOOL isWebsocket = http_response_is_websocket(rdg->http, response);
 
-	ntlm_free(rdg->ntlm);
-	rdg->ntlm = NULL;
-	response = http_response_recv(tls, TRUE);
-
-	if (!response)
-		return FALSE;
-
-	statusCode = http_response_get_status_code(response);
-	bodyLength = http_response_get_body_length(response);
-	encoding = http_response_get_transfer_encoding(response);
-	isWebsocket = http_response_is_websocket(rdg->http, response);
-	http_response_free(response);
-	WLog_DBG(TAG, "%s authorization result: %d", method, statusCode);
+	WLog_Print(rdg->log, WLOG_DEBUG, "%s authorization result: %s", method,
+	           freerdp_http_status_string_format(statusCode, buffer, ARRAYSIZE(buffer)));
 
 	switch (statusCode)
 	{
 		case HTTP_STATUS_OK:
+			if (isWebsocketMethod)
+			{
+				/* GET is only usable as a websocket upgrade, there is no OUT channel to carry on */
+				http_response_free(response);
+				return FALSE;
+			}
 			/* old rdg endpoint without websocket support, don't request websocket for RDG_IN_DATA
 			 */
 			http_context_enable_websocket_upgrade(rdg->http, FALSE);
+			http_response_free(response);
 			break;
 		case HTTP_STATUS_DENIED:
 			freerdp_set_last_error_log(rdg->context, FREERDP_ERROR_CONNECT_ACCESS_DENIED);
+			http_response_free(response);
 			return FALSE;
 		case HTTP_STATUS_SWITCH_PROTOCOLS:
+			http_response_free(response);
 			if (!isWebsocket)
 			{
 				/*
 				 * webserver is broken, a fallback may be possible here
 				 * but only if already tested with oppurtonistic upgrade
 				 */
-				if (http_context_is_websocket_upgrade_enabled(rdg->http))
+				if (!isWebsocketMethod && http_context_is_websocket_upgrade_enabled(rdg->http))
 				{
-					int fd = BIO_get_fd(tls->bio, NULL);
+					long fd = BIO_get_fd(tls->bio, nullptr);
 					if (fd >= 0)
 						closesocket((SOCKET)fd);
 					http_context_enable_websocket_upgrade(rdg->http, FALSE);
 					return rdg_establish_data_connection(rdg, tls, method, peerAddress, timeout,
-					                                     rpcFallback);
+					                                     rpcFallback, httpStatus);
 				}
 				return FALSE;
 			}
-			rdg->transferEncoding.isWebsocketTransport = TRUE;
-			rdg->transferEncoding.context.websocket.state = WebsocketStateOpcodeAndFin;
-			rdg->transferEncoding.context.websocket.responseStreamBuffer = NULL;
 
+			rdg->transferEncoding.isWebsocketTransport = TRUE;
+			if (!websocket_context_reset(rdg->transferEncoding.websocket))
+				return FALSE;
+
+			if (rdg->extAuth == HTTP_EXTENDED_AUTH_SSPI_NTLM)
+			{
+				/* create a new auth context for SSPI_NTLM. This must be done after the last
+				 * rdg_send_http_request */
+				if (!rdg_auth_init(rdg, tls, NTLM_SSP_NAME))
+					return FALSE;
+			}
 			return TRUE;
-			break;
 		default:
+			http_response_log_error_status(rdg->log, WLOG_WARN, response);
+			http_response_free(response);
 			return FALSE;
 	}
 
-	if (strcmp(method, "RDG_OUT_DATA") == 0)
+	if (strcmp(method, RDG_METHOD_OUT_DATA) == 0)
 	{
 		if (encoding == TransferEncodingChunked)
 		{
 			rdg->transferEncoding.httpTransferEncoding = TransferEncodingChunked;
-			rdg->transferEncoding.context.chunked.nextOffset = 0;
-			rdg->transferEncoding.context.chunked.headerFooterPos = 0;
-			rdg->transferEncoding.context.chunked.state = ChunkStateLenghHeader;
+			rdg->transferEncoding.chunked.nextOffset = 0;
+			rdg->transferEncoding.chunked.headerFooterPos = 0;
+			rdg->transferEncoding.chunked.state = ChunkStateLenghHeader;
 		}
-		if (!rdg_skip_seed_payload(tls, bodyLength, &rdg->transferEncoding))
+		if (!rdg_skip_seed_payload(rdg->context, tls, bodyLength, &rdg->transferEncoding))
 		{
 			return FALSE;
 		}
@@ -1875,21 +1763,29 @@ static BOOL rdg_establish_data_connection(rdpRdg* rdg, rdpTls* tls, const char* 
 	{
 		if (!rdg_send_http_request(rdg, tls, method, TransferEncodingChunked))
 			return FALSE;
+
+		if (rdg->extAuth == HTTP_EXTENDED_AUTH_SSPI_NTLM)
+		{
+			/* create a new auth context for SSPI_NTLM. This must be done after the last
+			 * rdg_send_http_request (RDG_IN_DATA is always after RDG_OUT_DATA) */
+			if (!rdg_auth_init(rdg, tls, NTLM_SSP_NAME))
+				return FALSE;
+		}
 	}
 
 	return TRUE;
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL rdg_tunnel_connect(rdpRdg* rdg)
 {
-	BOOL status;
-	wStream* s;
-	rdg_send_handshake(rdg);
+	if (!rdg_send_handshake(rdg))
+		return FALSE;
 
 	while (rdg->state < RDG_CLIENT_STATE_OPENED)
 	{
-		status = FALSE;
-		s = rdg_receive_packet(rdg);
+		BOOL status = FALSE;
+		wStream* s = rdg_receive_packet_until(rdg, 0);
 
 		if (s)
 		{
@@ -1899,7 +1795,10 @@ static BOOL rdg_tunnel_connect(rdpRdg* rdg)
 
 		if (!status)
 		{
-			rdg->context->rdp->transport->layer = TRANSPORT_LAYER_CLOSED;
+			WINPR_ASSERT(rdg);
+			WINPR_ASSERT(rdg->context);
+			WINPR_ASSERT(rdg->context->rdp);
+			transport_set_layer(rdg->context->rdp->transport, TRANSPORT_LAYER_CLOSED);
 			return FALSE;
 		}
 	}
@@ -1907,20 +1806,77 @@ static BOOL rdg_tunnel_connect(rdpRdg* rdg)
 	return TRUE;
 }
 
+/* RFC 9110: 405 rejects the method for this resource, 501 does not recognize the method at all.
+ * Anything else, including no HTTP answer at all, is not a reason to try another method. */
+static BOOL rdg_is_method_rejected(UINT16 httpStatus)
+{
+	return (httpStatus == HTTP_STATUS_BAD_METHOD) || (httpStatus == HTTP_STATUS_NOT_SUPPORTED);
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL rdg_establish_out_connection(rdpRdg* rdg, DWORD timeout, BOOL* rpcFallback)
+{
+	WINPR_ASSERT(rdg);
+	WINPR_ASSERT(rdg->context);
+	rdpRdp* rdp = rdg->context->rdp;
+	WINPR_ASSERT(rdp);
+	UINT16 httpStatus = 0;
+
+	/* Reconnecting: the method that worked before is known, do not probe the other one. A gateway
+	 * that is restarting fails both, and the second request could stall until the proxy in front
+	 * of it times out. */
+	if (rdp->rdgOutMethod)
+		return rdg_establish_data_connection(rdg, rdg->tlsOut, rdp->rdgOutMethod, nullptr, timeout,
+		                                     rpcFallback, &httpStatus);
+
+	if (rdg_establish_data_connection(rdg, rdg->tlsOut, RDG_METHOD_OUT_DATA, nullptr, timeout,
+	                                  rpcFallback, &httpStatus))
+	{
+		rdp->rdgOutMethod = RDG_METHOD_OUT_DATA;
+		return TRUE;
+	}
+
+	/* Only retry if the method itself was rejected. A gateway that is down or restarting answers
+	 * with a 5xx or not at all, and would only make the GET request wait for a proxy timeout. */
+	if (!rdg_is_method_rejected(httpStatus) ||
+	    !http_context_is_websocket_upgrade_enabled(rdg->http) || rdg_shall_abort(rdg))
+		return FALSE;
+
+	WLog_Print(rdg->log, WLOG_INFO,
+	           "%s request rejected, retrying the websocket upgrade with a %s request",
+	           RDG_METHOD_OUT_DATA, RDG_METHOD_WEBSOCKET);
+
+	credssp_auth_free(rdg->auth);
+	rdg->auth = nullptr;
+
+	/* rpcFallback stays as decided by the RDG_OUT_DATA answer, GET is not part of [MS-TSGU] */
+	BOOL ignored = FALSE;
+	if (!rdg_establish_data_connection(rdg, rdg->tlsOut, RDG_METHOD_WEBSOCKET, nullptr, timeout,
+	                                   &ignored, &httpStatus))
+		return FALSE;
+
+	rdp->rdgOutMethod = RDG_METHOD_WEBSOCKET;
+	*rpcFallback = FALSE;
+	return TRUE;
+}
+
 BOOL rdg_connect(rdpRdg* rdg, DWORD timeout, BOOL* rpcFallback)
 {
-	BOOL status;
+	BOOL status = 0;
 	SOCKET outConnSocket = 0;
-	char* peerAddress = NULL;
-	assert(rdg != NULL);
-	status =
-	    rdg_establish_data_connection(rdg, rdg->tlsOut, "RDG_OUT_DATA", NULL, timeout, rpcFallback);
+	char* peerAddress = nullptr;
+	BOOL rpcFallbackLocal = FALSE;
+	UINT16 httpStatus = 0;
+
+	WINPR_ASSERT(rdg != nullptr);
+	freerdp_set_last_error(rdg->context, ERROR_SUCCESS);
+	status = rdg_establish_out_connection(rdg, timeout, &rpcFallbackLocal);
 
 	if (status)
 	{
 		if (rdg->transferEncoding.isWebsocketTransport)
 		{
-			WLog_DBG(TAG, "Upgraded to websocket. RDG_IN_DATA not required");
+			WLog_Print(rdg->log, WLOG_DEBUG, "Upgraded to websocket. RDG_IN_DATA not required");
 		}
 		else
 		{
@@ -1930,129 +1886,96 @@ BOOL rdg_connect(rdpRdg* rdg, DWORD timeout, BOOL* rpcFallback)
 			BIO_get_socket(rdg->tlsOut->underlying, &outConnSocket);
 			peerAddress = freerdp_tcp_get_peer_address(outConnSocket);
 			status = rdg_establish_data_connection(rdg, rdg->tlsIn, "RDG_IN_DATA", peerAddress,
-			                                       timeout, NULL);
+			                                       timeout, &rpcFallbackLocal, &httpStatus);
 			free(peerAddress);
 		}
 	}
 
+	if (rpcFallback)
+		*rpcFallback = rpcFallbackLocal;
+
 	if (!status)
 	{
-		rdg->context->rdp->transport->layer = TRANSPORT_LAYER_CLOSED;
+		WINPR_ASSERT(rdg);
+		WINPR_ASSERT(rdg->context);
+		WINPR_ASSERT(rdg->context->rdp);
+		if (rpcFallbackLocal)
+		{
+			http_context_enable_websocket_upgrade(rdg->http, FALSE);
+			credssp_auth_free(rdg->auth);
+			rdg->auth = nullptr;
+		}
+
+		transport_set_layer(rdg->context->rdp->transport, TRANSPORT_LAYER_CLOSED);
 		return FALSE;
 	}
 
 	status = rdg_tunnel_connect(rdg);
 
-	if (!status)
-		return FALSE;
-
-	return TRUE;
+	return (status);
 }
 
+WINPR_ATTR_NODISCARD
 static int rdg_write_websocket_data_packet(rdpRdg* rdg, const BYTE* buf, int isize)
 {
-	size_t payloadSize;
-	size_t fullLen;
-	int status;
-	wStream* sWS;
-
-	uint32_t maskingKey;
-	BYTE* maskingKeyByte1 = (BYTE*)&maskingKey;
-	BYTE* maskingKeyByte2 = maskingKeyByte1 + 1;
-	BYTE* maskingKeyByte3 = maskingKeyByte1 + 2;
-	BYTE* maskingKeyByte4 = maskingKeyByte1 + 3;
-
-	int streamPos;
-
-	winpr_RAND((BYTE*)&maskingKey, 4);
-
-	payloadSize = isize + 10;
-	if ((isize < 0) || (isize > UINT16_MAX))
+	WINPR_ASSERT(rdg);
+	if (isize < 0)
 		return -1;
 
-	if (payloadSize < 1)
-		return 0;
+	const size_t payloadSize = (size_t)isize + 10;
+	union
+	{
+		UINT32 u32;
+		UINT8 u8[4];
+	} maskingKey;
 
-	if (payloadSize < 126)
-		fullLen = payloadSize + 6; /* 2 byte "mini header" + 4 byte masking key */
-	else if (payloadSize < 0x10000)
-		fullLen = payloadSize + 8; /* 2 byte "mini header" + 2 byte length + 4 byte masking key */
-	else
-		fullLen = payloadSize + 14; /* 2 byte "mini header" + 8 byte length + 4 byte masking key */
-
-	sWS = Stream_New(NULL, fullLen);
+	wStream* sWS =
+	    websocket_context_packet_new(payloadSize, WebsocketBinaryOpcode, &maskingKey.u32);
 	if (!sWS)
-		return FALSE;
+		return -1;
 
-	Stream_Write_UINT8(sWS, WEBSOCKET_FIN_BIT | WebsocketBinaryOpcode);
-	if (payloadSize < 126)
-		Stream_Write_UINT8(sWS, payloadSize | WEBSOCKET_MASK_BIT);
-	else if (payloadSize < 0x10000)
-	{
-		Stream_Write_UINT8(sWS, 126 | WEBSOCKET_MASK_BIT);
-		Stream_Write_UINT16_BE(sWS, payloadSize);
-	}
-	else
-	{
-		Stream_Write_UINT8(sWS, 127 | WEBSOCKET_MASK_BIT);
-		/* biggest packet possible is 0xffff + 0xa, so 32bit is always enough */
-		Stream_Write_UINT32_BE(sWS, 0);
-		Stream_Write_UINT32_BE(sWS, payloadSize);
-	}
-	Stream_Write_UINT32(sWS, maskingKey);
-
-	Stream_Write_UINT16(sWS, PKT_TYPE_DATA ^ (*maskingKeyByte1 | *maskingKeyByte2 << 8)); /* Type */
-	Stream_Write_UINT16(sWS, 0 ^ (*maskingKeyByte3 | *maskingKeyByte4 << 8)); /* Reserved */
-	Stream_Write_UINT32(sWS, (UINT32)payloadSize ^ maskingKey);               /* Packet length */
-	Stream_Write_UINT16(sWS,
-	                    (UINT16)isize ^ (*maskingKeyByte1 | *maskingKeyByte2 << 8)); /* Data size */
+	Stream_Write_UINT16(
+	    sWS, WINPR_ASSERTING_INT_CAST(
+	             uint16_t, PKT_TYPE_DATA ^ (maskingKey.u8[0] | maskingKey.u8[1] << 8))); /* Type */
+	Stream_Write_UINT16(
+	    sWS, WINPR_ASSERTING_INT_CAST(
+	             uint16_t, 0 ^ (maskingKey.u8[2] | maskingKey.u8[3] << 8))); /* Reserved */
+	Stream_Write_UINT32(
+	    sWS, WINPR_ASSERTING_INT_CAST(uint32_t, payloadSize ^ maskingKey.u32)); /* Packet length */
+	Stream_Write_UINT16(
+	    sWS, WINPR_ASSERTING_INT_CAST(
+	             uint16_t, isize ^ (maskingKey.u8[0] | maskingKey.u8[1] << 8))); /* Data size */
 
 	/* masking key is now off by 2 bytes. fix that */
-	maskingKey = (maskingKey & 0xffff) << 16 | (maskingKey >> 16);
+	maskingKey.u32 = (maskingKey.u32 & 0xffff) << 16 | (maskingKey.u32 >> 16);
 
-	/* mask as much as possible with 32bit access */
-	for (streamPos = 0; streamPos + 4 <= isize; streamPos += 4)
-	{
-		uint32_t masked = *((uint32_t*)((BYTE*)buf + streamPos)) ^ maskingKey;
-		Stream_Write_UINT32(sWS, masked);
-	}
-
-	/* mask the rest byte by byte */
-	for (; streamPos < isize; streamPos++)
-	{
-		BYTE* partialMask = (BYTE*)(&maskingKey) + streamPos % 4;
-		BYTE masked = *((BYTE*)((BYTE*)buf + streamPos)) ^ *partialMask;
-		Stream_Write_UINT8(sWS, masked);
-	}
-
-	Stream_SealLength(sWS);
-
-	status = tls_write_all(rdg->tlsOut, Stream_Buffer(sWS), Stream_Length(sWS));
-	Stream_Free(sWS, TRUE);
-
-	if (status < 0)
-		return status;
+	WINPR_ASSERT(rdg->tlsOut);
+	wStream sPacket = WINPR_C_ARRAY_INIT;
+	Stream_StaticConstInit(&sPacket, buf, (size_t)isize);
+	if (!websocket_context_mask_and_send(rdg->tlsOut->bio, sWS, &sPacket, maskingKey.u32))
+		return -1;
 
 	return isize;
 }
 
+WINPR_ATTR_NODISCARD
 static int rdg_write_chunked_data_packet(rdpRdg* rdg, const BYTE* buf, int isize)
 {
-	int status;
-	size_t len;
-	wStream* sChunk;
-	size_t size = (size_t)isize;
-	size_t packetSize = size + 10;
-	char chunkSize[11];
+	int status = 0;
+	size_t len = 0;
+	wStream* sChunk = nullptr;
 
-	if ((isize < 0) || (isize > UINT16_MAX))
+	if (isize > UINT16_MAX)
 		return -1;
 
+	const size_t size = (size_t)isize;
 	if (size < 1)
 		return 0;
 
-	sprintf_s(chunkSize, sizeof(chunkSize), "%" PRIxz "\r\n", packetSize);
-	sChunk = Stream_New(NULL, strnlen(chunkSize, sizeof(chunkSize)) + packetSize + 2);
+	const size_t packetSize = size + 10;
+	char chunkSize[11] = WINPR_C_ARRAY_INIT;
+	(void)sprintf_s(chunkSize, sizeof(chunkSize), "%" PRIxz "\r\n", packetSize);
+	sChunk = Stream_New(nullptr, strnlen(chunkSize, sizeof(chunkSize)) + packetSize + 2);
 
 	if (!sChunk)
 		return -1;
@@ -2067,10 +1990,7 @@ static int rdg_write_chunked_data_packet(rdpRdg* rdg, const BYTE* buf, int isize
 	Stream_SealLength(sChunk);
 	len = Stream_Length(sChunk);
 
-	if (len > INT_MAX)
-		return -1;
-
-	status = tls_write_all(rdg->tlsIn, Stream_Buffer(sChunk), (int)len);
+	status = freerdp_tls_write_all(rdg->tlsIn, Stream_Buffer(sChunk), len);
 	Stream_Free(sChunk, TRUE);
 
 	if (status < 0)
@@ -2079,36 +1999,33 @@ static int rdg_write_chunked_data_packet(rdpRdg* rdg, const BYTE* buf, int isize
 	return (int)size;
 }
 
+WINPR_ATTR_NODISCARD
 static int rdg_write_data_packet(rdpRdg* rdg, const BYTE* buf, int isize)
 {
+	WINPR_ASSERT(rdg);
 	if (rdg->transferEncoding.isWebsocketTransport)
-	{
-		if (rdg->transferEncoding.context.websocket.closeSent == TRUE)
-			return -1;
 		return rdg_write_websocket_data_packet(rdg, buf, isize);
-	}
 	else
 		return rdg_write_chunked_data_packet(rdg, buf, isize);
-
-	return -1;
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL rdg_process_close_packet(rdpRdg* rdg, wStream* s)
 {
-	int status = -1;
-	wStream* sClose;
-	UINT32 errorCode;
+	BOOL status = FALSE;
+	wStream* sClose = nullptr;
+	UINT32 errorCode = 0;
 	UINT32 packetSize = 12;
 
 	/* Read error code */
-	if (Stream_GetRemainingLength(s) < 4)
+	if (!Stream_CheckAndLogRequiredLengthWLog(rdg->log, s, 4))
 		return FALSE;
 	Stream_Read_UINT32(s, errorCode);
 
 	if (errorCode != 0)
 		freerdp_set_last_error_log(rdg->context, errorCode);
 
-	sClose = Stream_New(NULL, packetSize);
+	sClose = Stream_New(nullptr, packetSize);
 	if (!sClose)
 		return FALSE;
 
@@ -2120,16 +2037,26 @@ static BOOL rdg_process_close_packet(rdpRdg* rdg, wStream* s)
 	status = rdg_write_packet(rdg, sClose);
 	Stream_Free(sClose, TRUE);
 
-	return (status < 0 ? FALSE : TRUE);
+	if (status && (errorCode == 0))
+		rdg->channelClosed = TRUE;
+	return status;
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL rdg_process_keep_alive_packet(rdpRdg* rdg)
 {
-	int status = -1;
-	wStream* sKeepAlive;
+	BOOL status = FALSE;
 	size_t packetSize = 8;
 
-	sKeepAlive = Stream_New(NULL, packetSize);
+	/* A write never blocks, what the socket does not accept is queued without limit. Do not
+	 * queue one more answer for every keep alive received while the gateway has not read the
+	 * previous output, what is already pending keeps the connection alive. */
+	BIO* bio = rdg->transferEncoding.isWebsocketTransport ? rdg->tlsOut->bio : rdg->tlsIn->bio;
+	(void)BIO_flush(bio);
+	if (BIO_wpending(bio) > 0)
+		return TRUE;
+
+	wStream* sKeepAlive = Stream_New(nullptr, packetSize);
 
 	if (!sKeepAlive)
 		return FALSE;
@@ -2141,21 +2068,22 @@ static BOOL rdg_process_keep_alive_packet(rdpRdg* rdg)
 	status = rdg_write_packet(rdg, sKeepAlive);
 	Stream_Free(sKeepAlive, TRUE);
 
-	return (status < 0 ? FALSE : TRUE);
+	return status;
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL rdg_process_service_message(rdpRdg* rdg, wStream* s)
 {
-	const WCHAR* msg;
-	UINT16 msgLenBytes;
+	const WCHAR* msg = nullptr;
+	UINT16 msgLenBytes = 0;
 	rdpContext* context = rdg->context;
-	assert(context);
-	assert(context->instance);
+	WINPR_ASSERT(context);
+	WINPR_ASSERT(context->instance);
 
 	/* Read message string */
-	if (!rdg_read_http_unicode_string(s, &msg, &msgLenBytes))
+	if (!rdg_read_http_unicode_string(rdg->log, s, &msg, &msgLenBytes))
 	{
-		WLog_ERR(TAG, "[%s] Failed to read string", __FUNCTION__);
+		WLog_Print(rdg->log, WLOG_ERROR, "Failed to read string");
 		return FALSE;
 	}
 
@@ -2163,65 +2091,167 @@ static BOOL rdg_process_service_message(rdpRdg* rdg, wStream* s)
 	                    GATEWAY_MESSAGE_SERVICE, TRUE, FALSE, msgLenBytes, msg);
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL rdg_process_unknown_packet(rdpRdg* rdg, int type)
 {
 	WINPR_UNUSED(rdg);
 	WINPR_UNUSED(type);
-	WLog_WARN(TAG, "Unknown Control Packet received: %X", type);
+	WLog_Print(rdg->log, WLOG_WARN, "Unknown Control Packet received: %" PRIX32,
+	           WINPR_CXX_COMPAT_CAST(UINT32, type));
 	return TRUE;
 }
 
-static BOOL rdg_process_control_packet(rdpRdg* rdg, int type, size_t packetLength)
+WINPR_ATTR_NODISCARD
+static BOOL rdg_control_packet_payload_size_valid(int type, size_t payloadSize)
 {
-	wStream* s = NULL;
-	size_t readCount = 0;
-	int status;
-	size_t payloadSize = packetLength - sizeof(RdgPacketHeader);
+	switch (type)
+	{
+		case PKT_TYPE_KEEPALIVE:
+			return payloadSize == 0;
+		case PKT_TYPE_CLOSE_CHANNEL:
+		case PKT_TYPE_CLOSE_CHANNEL_RESPONSE:
+			return payloadSize == 4;
+		case PKT_TYPE_REAUTH_MESSAGE:
+			return payloadSize == 8;
+		case PKT_TYPE_SERVICE_MESSAGE:
+			/* cbMessageLen is a UINT16 followed by that many message bytes. */
+			return (payloadSize >= sizeof(UINT16)) && (payloadSize <= sizeof(UINT16) + UINT16_MAX);
+		default:
+			/* Unknown packets are tolerated for forward compatibility. Their payload is
+			 * discarded in bounded chunks below instead of being allocated. */
+			return TRUE;
+	}
+}
+
+/* Returns -1 on failure, 0 if the packet did not arrive completely yet (call again once there is
+ * more to read) and 1 if the packet was processed. */
+WINPR_ATTR_NODISCARD
+static int rdg_process_control_packet(rdpRdg* rdg, int type, size_t packetLength)
+{
+	wStream* s = nullptr;
+	int status = 0;
 
 	if (packetLength < sizeof(RdgPacketHeader))
-		return FALSE;
+		return -1;
 
-	assert(sizeof(RdgPacketHeader) < INT_MAX);
+	const size_t payloadSize = packetLength - sizeof(RdgPacketHeader);
 
-	if (payloadSize)
+	/* Validate the fixed-size control packet shapes before allocating anything. In particular
+	 * KEEPALIVE packets have no payload at all, despite what a malicious gateway may claim. */
+	if (!rdg_control_packet_payload_size_valid(type, payloadSize))
 	{
-		s = Stream_New(NULL, payloadSize);
+		WLog_Print(rdg->log, WLOG_ERROR,
+		           "invalid control packet type %" PRIX32 " or payload size %" PRIuz,
+		           WINPR_CXX_COMPAT_CAST(UINT32, type), payloadSize);
+		return -1;
+	}
 
-		if (!s)
-			return FALSE;
+	// NOLINTNEXTLINE(bugprone-sizeof-expression)
+	WINPR_ASSERT(sizeof(RdgPacketHeader) < INT_MAX);
 
-		while (readCount < payloadSize)
+	const BOOL payloadIgnored =
+	    (type != PKT_TYPE_CLOSE_CHANNEL) && (type != PKT_TYPE_SERVICE_MESSAGE);
+	if (payloadSize && payloadIgnored)
+	{
+		/* Reauthentication, close responses and unknown packets are currently ignored once
+		 * their framing has been consumed. Do not allocate attacker-controlled payload sizes
+		 * for them; discard the payload in bounded chunks while keeping the non-blocking
+		 * reassembly semantics of this callback. */
+		while (rdg->nextControlPayloadDiscardCount < payloadSize)
 		{
-			status = rdg_socket_read(rdg->tlsOut->bio, Stream_Pointer(s), payloadSize - readCount,
+			BYTE discard[RDG_CONTROL_PACKET_BUFFER_INCREMENT] = WINPR_C_ARRAY_INIT;
+			const size_t remaining = payloadSize - rdg->nextControlPayloadDiscardCount;
+			const size_t readSize = (remaining < sizeof(discard)) ? remaining : sizeof(discard);
+
+			if (rdg_shall_abort(rdg))
+				return -1;
+
+			status = rdg_socket_read(rdg->tlsOut->bio, rdg->context, discard, readSize,
+			                         &rdg->transferEncoding);
+			if (status <= 0)
+			{
+				if (!BIO_should_retry(rdg->tlsOut->bio))
+					return -1;
+
+				return 0;
+			}
+
+			if ((size_t)status > readSize)
+				return -1;
+			rdg->nextControlPayloadDiscardCount += (size_t)status;
+		}
+		rdg->nextControlPayloadDiscardCount = 0;
+	}
+	else if (payloadSize)
+	{
+		if (payloadSize > INT_MAX)
+			return -1;
+
+		/* This runs below a BIO read callback with the lock of the RDP session's TLS layer held, so
+		 * never wait for the rest of the payload here: keep what has arrived in rdg (released in
+		 * rdg_free if the packet never completes) and go on with the next read. The declared packet
+		 * length is only an upper bound for the fixed initial allocation; grow as payload bytes
+		 * actually arrive instead of trusting it up front. */
+		if (!rdg->nextControlPayload)
+		{
+			const size_t initialSize = (payloadSize < RDG_CONTROL_PACKET_BUFFER_INCREMENT)
+			                               ? payloadSize
+			                               : RDG_CONTROL_PACKET_BUFFER_INCREMENT;
+			rdg->nextControlPayload = Stream_New(nullptr, initialSize);
+		}
+
+		s = rdg->nextControlPayload;
+		if (!s)
+			return -1;
+
+		while (Stream_GetPosition(s) < payloadSize)
+		{
+			if (rdg_shall_abort(rdg))
+				return -1;
+
+			if (Stream_GetRemainingCapacity(s) == 0)
+			{
+				const size_t remaining = payloadSize - Stream_GetPosition(s);
+				const size_t increment = (remaining < RDG_CONTROL_PACKET_BUFFER_INCREMENT)
+				                             ? remaining
+				                             : RDG_CONTROL_PACKET_BUFFER_INCREMENT;
+				if (!Stream_EnsureRemainingCapacity(s, increment))
+					return -1;
+			}
+
+			const size_t remaining = payloadSize - Stream_GetPosition(s);
+			const size_t remainingCapacity = Stream_GetRemainingCapacity(s);
+			const size_t readSize = (remaining < remainingCapacity) ? remaining : remainingCapacity;
+
+			status = rdg_socket_read(rdg->tlsOut->bio, rdg->context, Stream_Pointer(s), readSize,
 			                         &rdg->transferEncoding);
 
 			if (status <= 0)
 			{
 				if (!BIO_should_retry(rdg->tlsOut->bio))
-				{
-					Stream_Free(s, TRUE);
-					return FALSE;
-				}
+					return -1;
 
-				continue;
+				return 0;
 			}
 
-			Stream_Seek(s, (size_t)status);
-			readCount += (size_t)status;
-
-			if (readCount > INT_MAX)
-			{
-				Stream_Free(s, TRUE);
-				return FALSE;
-			}
+			if (!Stream_SafeSeek(s, (size_t)status))
+				return -1;
 		}
 
-		Stream_SetPosition(s, 0);
+		rdg->nextControlPayload = nullptr;
+		Stream_SealLength(s);
+		Stream_ResetPosition(s);
 	}
 
 	switch (type)
 	{
 		case PKT_TYPE_CLOSE_CHANNEL:
+			if (!s)
+			{
+				WLog_Print(rdg->log, WLOG_ERROR,
+				           "PKT_TYPE_CLOSE_CHANNEL requires payload but none was sent");
+				return -1;
+			}
 			EnterCriticalSection(&rdg->writeSection);
 			status = rdg_process_close_packet(rdg, s);
 			LeaveCriticalSection(&rdg->writeSection);
@@ -2236,109 +2266,130 @@ static BOOL rdg_process_control_packet(rdpRdg* rdg, int type, size_t packetLengt
 		case PKT_TYPE_SERVICE_MESSAGE:
 			if (!s)
 			{
-				WLog_ERR(TAG, "[%s] PKT_TYPE_SERVICE_MESSAGE requires payload but none was sent",
-				         __FUNCTION__);
-				return FALSE;
+				WLog_Print(rdg->log, WLOG_ERROR,
+				           "PKT_TYPE_SERVICE_MESSAGE requires payload but none was sent");
+				return -1;
 			}
 			status = rdg_process_service_message(rdg, s);
 			break;
 
+		case PKT_TYPE_REAUTH_MESSAGE:
 		default:
 			status = rdg_process_unknown_packet(rdg, type);
 			break;
 	}
 
 	Stream_Free(s, TRUE);
-	return status;
+	return status ? 1 : -1;
 }
 
-static int rdg_read_data_packet(rdpRdg* rdg, BYTE* buffer, int size)
+WINPR_ATTR_NODISCARD
+static int rdg_read_data_packet(rdpRdg* rdg, BYTE* buffer, size_t size)
 {
-	RdgPacketHeader header;
-	size_t readCount = 0;
-	size_t readSize;
-	int status;
+	RdgPacketHeader header = WINPR_C_ARRAY_INIT;
+	size_t readSize = 0;
+	int status = 0;
 
 	if (!rdg->packetRemainingCount)
 	{
-		assert(sizeof(RdgPacketHeader) < INT_MAX);
+		// NOLINTNEXTLINE(bugprone-sizeof-expression)
+		WINPR_ASSERT(sizeof(RdgPacketHeader) < INT_MAX);
 
-		while (readCount < sizeof(RdgPacketHeader))
+		while (rdg->nextHeaderLengthRead < sizeof(RdgPacketHeader))
 		{
-			status = rdg_socket_read(rdg->tlsOut->bio, (BYTE*)(&header) + readCount,
-			                         (int)sizeof(RdgPacketHeader) - (int)readCount,
-			                         &rdg->transferEncoding);
+			if (rdg_shall_abort(rdg))
+				return -1;
+
+			status = rdg_socket_read(
+			    rdg->tlsOut->bio, rdg->context, &rdg->nextHeader[rdg->nextHeaderLengthRead],
+			    sizeof(RdgPacketHeader) - rdg->nextHeaderLengthRead, &rdg->transferEncoding);
+
+			if (status <= 0)
+			{
+				/* If a retry reason was given pass that on as no data read to the upper layers.
+				 * Everything else is an error or the end of the stream: bio_rdp_tls_read
+				 * returns 0 without a retry reason after the peer sent a TLS close_notify.
+				 */
+				if (BIO_should_retry(rdg->tlsOut->bio))
+					return 0;
+				return -1;
+			}
+
+			if ((size_t)status > sizeof(RdgPacketHeader) - rdg->nextHeaderLengthRead)
+				return -1;
+			rdg->nextHeaderLengthRead += (size_t)status;
+		}
+
+		WINPR_STATIC_ASSERT(sizeof(RdgPacketHeader) == sizeof(rdg->nextHeader));
+		if (rdg->nextHeaderLengthRead == sizeof(RdgPacketHeader))
+			memcpy(&header, rdg->nextHeader, sizeof(header));
+
+		if (header.type != PKT_TYPE_DATA)
+		{
+			status = rdg_process_control_packet(rdg, header.type, header.packetLength);
+
+			/* the header is still needed as long as the packet is incomplete */
+			if (status <= 0)
+				return status;
+
+			rdg->nextHeaderLengthRead = 0;
+			return 0;
+		}
+
+		while (rdg->nextDataLengthRead < sizeof(rdg->nextDataLength))
+		{
+			if (rdg_shall_abort(rdg))
+				return -1;
+			status = rdg_socket_read(
+			    rdg->tlsOut->bio, rdg->context, &rdg->nextDataLength[rdg->nextDataLengthRead],
+			    sizeof(rdg->nextDataLength) - rdg->nextDataLengthRead, &rdg->transferEncoding);
 
 			if (status <= 0)
 			{
 				if (!BIO_should_retry(rdg->tlsOut->bio))
 					return -1;
 
-				if (!readCount)
-					return 0;
-
-				BIO_wait_read(rdg->tlsOut->bio, 50);
-				continue;
+				/* header and partial length stay in rdg for the next read */
+				return 0;
 			}
 
-			readCount += (size_t)status;
-
-			if (readCount > INT_MAX)
+			if ((size_t)status > sizeof(rdg->nextDataLength) - rdg->nextDataLengthRead)
 				return -1;
+			rdg->nextDataLengthRead += (size_t)status;
 		}
 
-		if (header.type != PKT_TYPE_DATA)
-		{
-			status = rdg_process_control_packet(rdg, header.type, header.packetLength);
-
-			if (!status)
-				return -1;
-
-			return 0;
-		}
-
-		readCount = 0;
-
-		while (readCount < 2)
-		{
-			status =
-			    rdg_socket_read(rdg->tlsOut->bio, (BYTE*)(&rdg->packetRemainingCount) + readCount,
-			                    2 - (int)readCount, &rdg->transferEncoding);
-
-			if (status < 0)
-			{
-				if (!BIO_should_retry(rdg->tlsOut->bio))
-					return -1;
-
-				BIO_wait_read(rdg->tlsOut->bio, 50);
-				continue;
-			}
-
-			readCount += (size_t)status;
-		}
+		WINPR_STATIC_ASSERT(sizeof(rdg->packetRemainingCount) == sizeof(rdg->nextDataLength));
+		memcpy(&rdg->packetRemainingCount, rdg->nextDataLength, sizeof(rdg->nextDataLength));
+		rdg->nextDataLengthRead = 0;
+		rdg->nextHeaderLengthRead = 0;
 	}
 
 	readSize = (rdg->packetRemainingCount < size) ? rdg->packetRemainingCount : size;
-	status = rdg_socket_read(rdg->tlsOut->bio, buffer, readSize, &rdg->transferEncoding);
+	status =
+	    rdg_socket_read(rdg->tlsOut->bio, rdg->context, buffer, readSize, &rdg->transferEncoding);
 
 	if (status <= 0)
 	{
 		if (!BIO_should_retry(rdg->tlsOut->bio))
-		{
 			return -1;
-		}
 
 		return 0;
 	}
 
-	rdg->packetRemainingCount -= status;
+	rdg->packetRemainingCount -= WINPR_ASSERTING_INT_CAST(UINT16, status);
 	return status;
 }
 
+WINPR_ATTR_NODISCARD
 static int rdg_bio_write(BIO* bio, const char* buf, int num)
 {
-	int status;
+	int status = 0;
 	rdpRdg* rdg = (rdpRdg*)BIO_get_data(bio);
+	if (num < 0)
+		return num;
+	if (rdg->channelClosed || rdg->closeResponsePending)
+		return -1;
+
 	BIO_clear_flags(bio, BIO_FLAGS_WRITE);
 	EnterCriticalSection(&rdg->writeSection);
 	status = rdg_write_data_packet(rdg, (const BYTE*)buf, num);
@@ -2354,19 +2405,18 @@ static int rdg_bio_write(BIO* bio, const char* buf, int num)
 		BIO_set_flags(bio, BIO_FLAGS_WRITE);
 		WSASetLastError(WSAEWOULDBLOCK);
 	}
-	else
-	{
-		BIO_set_flags(bio, BIO_FLAGS_WRITE);
-	}
 
 	return status;
 }
 
+WINPR_ATTR_NODISCARD
 static int rdg_bio_read(BIO* bio, char* buf, int size)
 {
-	int status;
+	int status = 0;
 	rdpRdg* rdg = (rdpRdg*)BIO_get_data(bio);
-	status = rdg_read_data_packet(rdg, (BYTE*)buf, size);
+	if (size < 0)
+		return size;
+	status = rdg_read_data_packet(rdg, (BYTE*)buf, (size_t)size);
 
 	if (status < 0)
 	{
@@ -2387,6 +2437,7 @@ static int rdg_bio_read(BIO* bio, char* buf, int size)
 	return status;
 }
 
+WINPR_ATTR_NODISCARD
 static int rdg_bio_puts(BIO* bio, const char* str)
 {
 	WINPR_UNUSED(bio);
@@ -2394,6 +2445,8 @@ static int rdg_bio_puts(BIO* bio, const char* str)
 	return -2;
 }
 
+WINPR_ATTR_NODISCARD
+// NOLINTNEXTLINE(readability-non-const-parameter)
 static int rdg_bio_gets(BIO* bio, char* str, int size)
 {
 	WINPR_UNUSED(bio);
@@ -2402,10 +2455,11 @@ static int rdg_bio_gets(BIO* bio, char* str, int size)
 	return -2;
 }
 
-static long rdg_bio_ctrl(BIO* bio, int cmd, long arg1, void* arg2)
+WINPR_ATTR_NODISCARD
+static long rdg_bio_ctrl(BIO* in_bio, int cmd, long arg1, void* arg2)
 {
 	long status = -1;
-	rdpRdg* rdg = (rdpRdg*)BIO_get_data(bio);
+	rdpRdg* rdg = (rdpRdg*)BIO_get_data(in_bio);
 	rdpTls* tlsOut = rdg->tlsOut;
 	rdpTls* tlsIn = rdg->tlsIn;
 
@@ -2422,42 +2476,42 @@ static long rdg_bio_ctrl(BIO* bio, int cmd, long arg1, void* arg2)
 	}
 	else if (cmd == BIO_C_READ_BLOCKED)
 	{
-		BIO* bio = tlsOut->bio;
-		status = BIO_read_blocked(bio);
+		BIO* cbio = tlsOut->bio;
+		status = BIO_read_blocked(cbio);
 	}
 	else if (cmd == BIO_C_WRITE_BLOCKED)
 	{
-		BIO* bio = tlsIn->bio;
+		BIO* cbio = tlsIn->bio;
 
 		if (rdg->transferEncoding.isWebsocketTransport)
-			bio = tlsOut->bio;
+			cbio = tlsOut->bio;
 
-		status = BIO_write_blocked(bio);
+		status = BIO_write_blocked(cbio);
 	}
 	else if (cmd == BIO_C_WAIT_READ)
 	{
 		int timeout = (int)arg1;
-		BIO* bio = tlsOut->bio;
+		BIO* cbio = tlsOut->bio;
 
-		if (BIO_read_blocked(bio))
-			return BIO_wait_read(bio, timeout);
-		else if (BIO_write_blocked(bio))
-			return BIO_wait_write(bio, timeout);
+		if (BIO_read_blocked(cbio))
+			return BIO_wait_read(cbio, timeout);
+		else if (BIO_write_blocked(cbio))
+			return BIO_wait_write(cbio, timeout);
 		else
 			status = 1;
 	}
 	else if (cmd == BIO_C_WAIT_WRITE)
 	{
 		int timeout = (int)arg1;
-		BIO* bio = tlsIn->bio;
+		BIO* cbio = tlsIn->bio;
 
 		if (rdg->transferEncoding.isWebsocketTransport)
-			bio = tlsOut->bio;
+			cbio = tlsOut->bio;
 
-		if (BIO_write_blocked(bio))
-			status = BIO_wait_write(bio, timeout);
-		else if (BIO_read_blocked(bio))
-			status = BIO_wait_read(bio, timeout);
+		if (BIO_write_blocked(cbio))
+			status = BIO_wait_write(cbio, timeout);
+		else if (BIO_read_blocked(cbio))
+			status = BIO_wait_read(cbio, timeout);
 		else
 			status = 1;
 	}
@@ -2473,10 +2527,27 @@ static long rdg_bio_ctrl(BIO* bio, int cmd, long arg1, void* arg2)
 		 */
 		status = BIO_ctrl(tlsOut->bio, cmd, arg1, arg2);
 	}
-
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+	else if (cmd == BIO_CTRL_GET_KTLS_SEND)
+	{
+		/* Even though BIO_get_ktls_send says that returning negative values is valid
+		 * openssl internal sources are full of if(!BIO_get_ktls_send && ) stuff. This has some
+		 * nasty sideeffects. return 0 as proper no KTLS offloading flag
+		 */
+		status = 0;
+	}
+	else if (cmd == BIO_CTRL_GET_KTLS_RECV)
+	{
+		/* Even though BIO_get_ktls_recv says that returning negative values is valid
+		 * there is no reason to trust  trust negative values are implemented right everywhere
+		 */
+		status = 0;
+	}
+#endif
 	return status;
 }
 
+WINPR_ATTR_NODISCARD
 static int rdg_bio_new(BIO* bio)
 {
 	BIO_set_init(bio, 1);
@@ -2484,20 +2555,22 @@ static int rdg_bio_new(BIO* bio)
 	return 1;
 }
 
+WINPR_ATTR_NODISCARD
 static int rdg_bio_free(BIO* bio)
 {
 	WINPR_UNUSED(bio);
 	return 1;
 }
 
+WINPR_ATTR_NODISCARD
 static BIO_METHOD* BIO_s_rdg(void)
 {
-	static BIO_METHOD* bio_methods = NULL;
+	static BIO_METHOD* bio_methods = nullptr;
 
-	if (bio_methods == NULL)
+	if (bio_methods == nullptr)
 	{
 		if (!(bio_methods = BIO_meth_new(BIO_TYPE_TSG, "RDGateway")))
-			return NULL;
+			return nullptr;
 
 		BIO_meth_set_write(bio_methods, rdg_bio_write);
 		BIO_meth_set_read(bio_methods, rdg_bio_read);
@@ -2513,96 +2586,114 @@ static BIO_METHOD* BIO_s_rdg(void)
 
 rdpRdg* rdg_new(rdpContext* context)
 {
-	rdpRdg* rdg;
-	RPC_CSTR stringUuid;
-	char bracedUuid[40];
-	RPC_STATUS rpcStatus;
-
 	if (!context)
-		return NULL;
+		return nullptr;
 
-	rdg = (rdpRdg*)calloc(1, sizeof(rdpRdg));
+	rdpRdg* rdg = (rdpRdg*)calloc(1, sizeof(rdpRdg));
+	if (!rdg)
+		return nullptr;
 
-	if (rdg)
+	rdg->log = WLog_Get(TAG);
+	rdg->state = RDG_CLIENT_STATE_INITIAL;
+	rdg->context = context;
+	rdpSettings* settings = rdg->context->settings;
+	rdg->extAuth = (settings->GatewayHttpExtAuthSspiNtlm ? HTTP_EXTENDED_AUTH_SSPI_NTLM
+	                                                     : HTTP_EXTENDED_AUTH_NONE);
+
+	if (settings->GatewayAccessToken)
+		rdg->extAuth = HTTP_EXTENDED_AUTH_PAA;
+
+	rdg->tlsOut = freerdp_tls_new(rdg->context);
+
+	if (!rdg->tlsOut)
+		goto rdg_alloc_error;
+
+	rdg->tlsIn = freerdp_tls_new(rdg->context);
+
+	if (!rdg->tlsIn)
+		goto rdg_alloc_error;
+
+	rdg->http = http_context_new();
+
+	if (!rdg->http)
+		goto rdg_alloc_error;
+
+	GUID guid = WINPR_C_ARRAY_INIT;
+	if (UuidFromStringA((RPC_CSTR)settings->CorrelationId, &guid) != RPC_S_OK)
+		goto rdg_alloc_error;
+
 	{
-		rdg->state = RDG_CLIENT_STATE_INITIAL;
-		rdg->context = context;
-		rdg->settings = rdg->context->settings;
-		rdg->extAuth = HTTP_EXTENDED_AUTH_NONE;
-
-		if (rdg->settings->GatewayAccessToken)
-			rdg->extAuth = HTTP_EXTENDED_AUTH_PAA;
-
-		UuidCreate(&rdg->guid);
-		rpcStatus = UuidToStringA(&rdg->guid, &stringUuid);
-
-		if (rpcStatus == RPC_S_OUT_OF_MEMORY)
+		wStream gbuf = WINPR_C_ARRAY_INIT;
+		wStream* gs = Stream_StaticInit(&gbuf, rdg->correlationId, sizeof(rdg->correlationId));
+		if (!gs)
 			goto rdg_alloc_error;
-
-		sprintf_s(bracedUuid, sizeof(bracedUuid), "{%s}", stringUuid);
-		RpcStringFreeA(&stringUuid);
-		rdg->tlsOut = tls_new(rdg->settings);
-
-		if (!rdg->tlsOut)
-			goto rdg_alloc_error;
-
-		rdg->tlsIn = tls_new(rdg->settings);
-
-		if (!rdg->tlsIn)
-			goto rdg_alloc_error;
-
-		rdg->http = http_context_new();
-
-		if (!rdg->http)
-			goto rdg_alloc_error;
-
-		if (!http_context_set_uri(rdg->http, "/remoteDesktopGateway/") ||
-		    !http_context_set_accept(rdg->http, "*/*") ||
-		    !http_context_set_cache_control(rdg->http, "no-cache") ||
-		    !http_context_set_pragma(rdg->http, "no-cache") ||
-		    !http_context_set_connection(rdg->http, "Keep-Alive") ||
-		    !http_context_set_user_agent(rdg->http, "MS-RDGateway/1.0") ||
-		    !http_context_set_host(rdg->http, rdg->settings->GatewayHostname) ||
-		    !http_context_set_rdg_connection_id(rdg->http, bracedUuid) ||
-		    !http_context_enable_websocket_upgrade(
-		        rdg->http,
-		        freerdp_settings_get_bool(rdg->settings, FreeRDP_GatewayHttpUseWebsockets)))
-		{
-			goto rdg_alloc_error;
-		}
-
-		if (rdg->extAuth != HTTP_EXTENDED_AUTH_NONE)
-		{
-			switch (rdg->extAuth)
-			{
-				case HTTP_EXTENDED_AUTH_PAA:
-					if (!http_context_set_rdg_auth_scheme(rdg->http, "PAA"))
-						goto rdg_alloc_error;
-
-					break;
-
-				default:
-					WLog_DBG(TAG, "RDG extended authentication method %d not supported",
-					         rdg->extAuth);
-			}
-		}
-
-		rdg->frontBio = BIO_new(BIO_s_rdg());
-
-		if (!rdg->frontBio)
-			goto rdg_alloc_error;
-
-		BIO_set_data(rdg->frontBio, rdg);
-		InitializeCriticalSection(&rdg->writeSection);
-
-		rdg->transferEncoding.httpTransferEncoding = TransferEncodingIdentity;
-		rdg->transferEncoding.isWebsocketTransport = FALSE;
+		Stream_Write_UINT32(gs, guid.Data1);
+		Stream_Write_UINT16(gs, guid.Data2);
+		Stream_Write_UINT16(gs, guid.Data3);
+		Stream_Write(gs, guid.Data4, sizeof(guid.Data4));
+		rdg->hasCorrelationId = TRUE;
 	}
+
+	if (!http_context_set_uri(rdg->http, "/remoteDesktopGateway/") ||
+	    !http_context_set_accept(rdg->http, "*/*") ||
+	    !http_context_set_cache_control(rdg->http, "no-cache") ||
+	    !http_context_set_pragma(rdg->http, "no-cache") ||
+	    !http_context_set_connection(rdg->http, "Keep-Alive") ||
+	    !http_context_set_user_agent(rdg->http, "MS-RDGateway/1.0") ||
+	    !http_context_set_host(rdg->http, rdg->context->settings->GatewayHostname) ||
+	    !http_context_set_rdg_connection_id(rdg->http) ||
+	    !http_context_set_rdg_correlation_id(rdg->http, &guid) ||
+	    !http_context_enable_websocket_upgrade(
+	        rdg->http,
+	        freerdp_settings_get_bool(rdg->context->settings, FreeRDP_GatewayHttpUseWebsockets)))
+	{
+		goto rdg_alloc_error;
+	}
+
+	if (rdg->extAuth != HTTP_EXTENDED_AUTH_NONE)
+	{
+		switch (rdg->extAuth)
+		{
+			case HTTP_EXTENDED_AUTH_PAA:
+				if (!http_context_set_rdg_auth_scheme(rdg->http, "PAA"))
+					goto rdg_alloc_error;
+
+				break;
+
+			case HTTP_EXTENDED_AUTH_SSPI_NTLM:
+				if (!http_context_set_rdg_auth_scheme(rdg->http, "SSPI_NTLM"))
+					goto rdg_alloc_error;
+
+				break;
+
+			default:
+				WLog_Print(rdg->log, WLOG_DEBUG,
+				           "RDG extended authentication method %d not supported", rdg->extAuth);
+		}
+	}
+
+	rdg->frontBio = BIO_new(BIO_s_rdg());
+
+	if (!rdg->frontBio)
+		goto rdg_alloc_error;
+
+	BIO_set_data(rdg->frontBio, rdg);
+	InitializeCriticalSection(&rdg->writeSection);
+
+	rdg->transferEncoding.httpTransferEncoding = TransferEncodingIdentity;
+	rdg->transferEncoding.isWebsocketTransport = FALSE;
+
+	rdg->transferEncoding.websocket = websocket_context_new();
+	if (!rdg->transferEncoding.websocket)
+		goto rdg_alloc_error;
 
 	return rdg;
 rdg_alloc_error:
+	WINPR_PRAGMA_DIAG_PUSH
+	WINPR_PRAGMA_DIAG_IGNORED_MISMATCHED_DEALLOC
 	rdg_free(rdg);
-	return NULL;
+	WINPR_PRAGMA_DIAG_POP
+	return nullptr;
 }
 
 void rdg_free(rdpRdg* rdg)
@@ -2610,29 +2701,356 @@ void rdg_free(rdpRdg* rdg)
 	if (!rdg)
 		return;
 
-	tls_free(rdg->tlsOut);
-	tls_free(rdg->tlsIn);
+	freerdp_tls_free(rdg->tlsOut);
+	freerdp_tls_free(rdg->tlsIn);
 	http_context_free(rdg->http);
-	ntlm_free(rdg->ntlm);
+	credssp_auth_free(rdg->auth);
 
 	if (!rdg->attached)
 		BIO_free_all(rdg->frontBio);
 
 	DeleteCriticalSection(&rdg->writeSection);
-	if (rdg->transferEncoding.isWebsocketTransport)
-	{
-		if (rdg->transferEncoding.context.websocket.responseStreamBuffer != NULL)
-			Stream_Free(rdg->transferEncoding.context.websocket.responseStreamBuffer, TRUE);
-	}
+
+	smartcardCertInfo_Free(rdg->smartcard);
+
+	websocket_context_free(rdg->transferEncoding.websocket);
+	Stream_Free(rdg->nextControlPayload, TRUE);
+	rdg_clear_udp_channel_info(rdg);
 
 	free(rdg);
+}
+
+BOOL rdg_detach_for_redirect(rdpRdg* rdg)
+{
+	if (!rdg)
+		return FALSE;
+
+	/* The tunnel must be between packets: a partially read header, control payload or data
+	 * length cannot be resumed once the channel is replaced. An unread data payload is fine, it
+	 * is old channel data and is discarded by rdg_reopen_channel. A partially read websocket
+	 * frame is fine too, the websocket context carries on with it. But nothing can be sent once
+	 * a websocket close frame went out. */
+	const BOOL websocketClosing = rdg->transferEncoding.isWebsocketTransport &&
+	                              websocket_context_is_closing(rdg->transferEncoding.websocket);
+	if (!rdg->attached || !rdg->frontBio || websocketClosing ||
+	    (rdg->state != RDG_CLIENT_STATE_OPENED) || rdg->nextHeaderLengthRead ||
+	    rdg->nextControlPayload || rdg->nextControlPayloadDiscardCount || rdg->nextDataLengthRead ||
+	    rdg->closeResponsePending)
+	{
+		WLog_Print(rdg->log, WLOG_INFO,
+		           "[RDG-REUSE] Cannot detach tunnel: attached=%d frontBioPresent=%d websocket=%d "
+		           "websocketClosing=%d "
+		           "state=%d expectedState=%d remainingPayloadBytes=%u bufferedHeaderBytes=%zu "
+		           "bufferedControlPayload=%d discardedControlBytes=%zu "
+		           "bufferedDataLengthBytes=%zu closeResponsePending=%d",
+		           (int)rdg->attached, rdg->frontBio != nullptr,
+		           (int)rdg->transferEncoding.isWebsocketTransport, (int)websocketClosing,
+		           (int)rdg->state, (int)RDG_CLIENT_STATE_OPENED,
+		           (unsigned int)rdg->packetRemainingCount, rdg->nextHeaderLengthRead,
+		           rdg->nextControlPayload != nullptr, rdg->nextControlPayloadDiscardCount,
+		           rdg->nextDataLengthRead, (int)rdg->closeResponsePending);
+		return FALSE;
+	}
+
+	/* The old transport still owns this BIO, possibly under session TLS.
+	 * Its destruction does not own or free rdg, or the two outer HTTPS streams. */
+	rdg->frontBio = nullptr;
+	rdg->attached = FALSE;
+	return TRUE;
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL rdg_send_redirect_close(rdpRdg* rdg)
+{
+	BYTE buf[12] = WINPR_C_ARRAY_INIT;
+	const UINT32 bsize = sizeof(buf);
+	wStream s = WINPR_C_ARRAY_INIT;
+	Stream_StaticInit(&s, buf, sizeof(buf));
+	Stream_Write_UINT16(&s, PKT_TYPE_CLOSE_CHANNEL);
+	Stream_Write_UINT16(&s, 0);
+	Stream_Write_UINT32(&s, bsize);
+	Stream_Write_UINT32(&s, 0);
+	Stream_SealLength(&s);
+	return rdg_write_packet(rdg, &s);
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL rdg_discard_redirect_payload(rdpRdg* rdg)
+{
+	if (!rdg->packetRemainingCount)
+		return TRUE;
+
+	WLog_Print(rdg->log, WLOG_INFO, "[RDG-REUSE] Discarding %u unread bytes from the old channel",
+	           (unsigned int)rdg->packetRemainingCount);
+	BYTE buffer[1024];
+	wStream discard = WINPR_C_ARRAY_INIT;
+	Stream_StaticInit(&discard, buffer, sizeof(buffer));
+	while (rdg->packetRemainingCount)
+	{
+		const UINT16 count = (UINT16)MIN(sizeof(buffer), rdg->packetRemainingCount);
+		if (!rdg_read_all_until(rdg->context, rdg->tlsOut, &discard, count, &rdg->transferEncoding,
+		                        rdg->redirectDeadline))
+			return FALSE;
+		rdg->packetRemainingCount -= count;
+	}
+	return TRUE;
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL rdg_wait_for_redirect_channel(rdpRdg* rdg, BOOL closing, UINT64 deadline)
+{
+	while (rdg_redirect_continue(rdg))
+	{
+		wStream* s = rdg_receive_packet_until(rdg, deadline);
+		if (!s)
+			return FALSE;
+		if (!rdg_redirect_continue(rdg))
+		{
+			Stream_Free(s, TRUE);
+			return FALSE;
+		}
+
+		UINT16 type = 0;
+		UINT32 code = 0;
+		BOOL done = FALSE;
+		BOOL ok = TRUE;
+		Stream_ResetPosition(s);
+		Stream_Read_UINT16(s, type);
+		Stream_Seek(s, 6);
+		switch (type)
+		{
+			case PKT_TYPE_CLOSE_CHANNEL_RESPONSE:
+				ok = closing && rdg->closeResponsePending &&
+				     Stream_CheckAndLogRequiredLengthWLog(rdg->log, s, 4);
+				if (ok)
+				{
+					Stream_Read_UINT32(s, code);
+					ok = (code == 0);
+					if (!ok)
+						freerdp_set_last_error_log(rdg->context, code);
+					else
+					{
+						rdg->closeResponsePending = FALSE;
+						rdg->channelClosed = TRUE;
+					}
+					done = TRUE;
+				}
+				break;
+			case PKT_TYPE_CLOSE_CHANNEL:
+				/* A simultaneous server close must be acknowledged, but does not
+				 * consume the outstanding response to our own close request. */
+				ok = rdg_process_close_packet(rdg, s) && rdg->channelClosed;
+				if (!closing)
+					ok = FALSE;
+				break;
+			case PKT_TYPE_CHANNEL_RESPONSE:
+				ok = !closing && rdg_process_channel_response(rdg, s);
+				done = TRUE;
+				break;
+			case PKT_TYPE_KEEPALIVE:
+				ok = rdg_process_keep_alive_packet(rdg);
+				break;
+			case PKT_TYPE_SERVICE_MESSAGE:
+				ok = rdg_process_service_message(rdg, s);
+				break;
+			case PKT_TYPE_DATA:
+				/* As required by MS-TSGU 3.7.5.4, discard data for the closing channel. */
+				ok = closing;
+				break;
+			default:
+				ok = FALSE;
+				break;
+		}
+
+		WLog_Print(rdg->log, WLOG_DEBUG, "[RDG-REUSE] %s: %s (ok=%d, code=0x%08" PRIx32 ")",
+		           closing ? "close" : "open", rdg_pkt_type_to_string(type), ok, code);
+		Stream_Free(s, TRUE);
+		if (!ok || done)
+			return ok;
+	}
+	return FALSE;
+}
+
+BOOL rdg_reopen_channel(rdpRdg* rdg)
+{
+	BOOL status = FALSE;
+	WINPR_ASSERT(rdg);
+	WINPR_ASSERT(!rdg->frontBio && !rdg->attached);
+	const UINT32 timeout =
+	    freerdp_settings_get_uint32(rdg->context->settings, FreeRDP_GatewayResponseTimeout);
+	if (timeout == 0)
+	{
+		WLog_Print(rdg->log, WLOG_ERROR, "[RDG-REUSE] GatewayResponseTimeout must be positive");
+		goto out;
+	}
+
+	/* A fresh session TLS BIO will be built over the new channel. Keep the
+	 * authorized gateway tunnel (and HTTP framing state) intact. */
+	WLog_Print(rdg->log, WLOG_INFO, "[RDG-REUSE] Reusing authorized HTTP gateway tunnel");
+	rdg->redirectDeadline = GetTickCount64() + timeout;
+	if (!rdg_redirect_continue(rdg))
+		goto out;
+	if (!rdg->channelClosed)
+	{
+		rdg->closeResponsePending = TRUE;
+		if (!rdg_send_redirect_close(rdg))
+		{
+			WLog_Print(rdg->log, WLOG_ERROR, "[RDG-REUSE] Failed to write/drain close request");
+			goto out;
+		}
+	}
+
+	/* The RDP redirect may end inside a gateway DATA packet. Its unread payload is
+	 * old channel data, not a new header. Drain it within the close phase budget. */
+	if (!rdg_discard_redirect_payload(rdg))
+	{
+		const BOOL timely = rdg_redirect_continue(rdg);
+		WLog_Print(rdg->log, WLOG_ERROR, "[RDG-REUSE] Old channel payload drain failed: %s",
+		           timely ? "read error or disconnect" : "timeout or cancellation");
+		goto out;
+	}
+	if (rdg->closeResponsePending)
+	{
+		if (!rdg_wait_for_redirect_channel(rdg, TRUE, rdg->redirectDeadline))
+		{
+			const BOOL timely = rdg_redirect_continue(rdg);
+			WLog_Print(rdg->log, WLOG_ERROR, "[RDG-REUSE] Close response failed: %s",
+			           timely ? "disconnect or unexpected packet" : "timeout or cancellation");
+			goto out;
+		}
+	}
+
+	/* Each phase uses the configured gateway response budget, including writes.
+	 * TcpConnectTimeout applies only to creating TCP sockets, not these responses. */
+	rdg_clear_udp_channel_info(rdg);
+	rdg->redirectDeadline = GetTickCount64() + timeout;
+	if (!rdg_send_channel_create(rdg))
+	{
+		WLog_Print(rdg->log, WLOG_ERROR,
+		           "[RDG-REUSE] Failed to write/drain channel create request");
+		goto out;
+	}
+	if (!rdg_wait_for_redirect_channel(rdg, FALSE, rdg->redirectDeadline))
+	{
+		const BOOL timely = rdg_redirect_continue(rdg);
+		WLog_Print(rdg->log, WLOG_ERROR, "[RDG-REUSE] Channel response failed: %s",
+		           timely ? "gateway result, disconnect or unexpected packet"
+		                  : "timeout or cancellation");
+		goto out;
+	}
+
+	rdg->frontBio = BIO_new(BIO_s_rdg());
+	if (!rdg->frontBio)
+		goto out;
+	BIO_set_data(rdg->frontBio, rdg);
+	WLog_Print(rdg->log, WLOG_INFO, "[RDG-REUSE] Opened redirected channel");
+	status = TRUE;
+out:
+	rdg->redirectDeadline = 0;
+	if (!status)
+		freerdp_set_last_error_if_not(rdg->context, FREERDP_ERROR_CONNECT_TRANSPORT_FAILED);
+	return status;
 }
 
 BIO* rdg_get_front_bio_and_take_ownership(rdpRdg* rdg)
 {
 	if (!rdg)
-		return NULL;
+		return nullptr;
 
 	rdg->attached = TRUE;
 	return rdg->frontBio;
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL rdg_resolve_udp_address(rdpRdg* rdg, UINT16 udpPort, struct sockaddr_storage* address,
+                                    size_t* length)
+{
+	WINPR_ASSERT(rdg);
+	WINPR_ASSERT(address);
+	WINPR_ASSERT(length);
+
+	int sockfd = -1;
+	if (rdg->tlsOut && rdg->tlsOut->underlying &&
+	    (BIO_get_fd(rdg->tlsOut->underlying, &sockfd) >= 0) && (sockfd >= 0))
+	{
+		socklen_t len = WINPR_ASSERTING_INT_CAST(socklen_t, sizeof(*address));
+		if (getpeername(sockfd, (struct sockaddr*)address, &len) == 0)
+		{
+			if (address->ss_family == AF_INET)
+			{
+				struct sockaddr_in* in4 = (struct sockaddr_in*)address;
+				in4->sin_port = htons(udpPort);
+				*length = sizeof(*in4);
+				return TRUE;
+			}
+			if (address->ss_family == AF_INET6)
+			{
+				struct sockaddr_in6* in6 = (struct sockaddr_in6*)address;
+				in6->sin6_port = htons(udpPort);
+				*length = sizeof(*in6);
+				return TRUE;
+			}
+		}
+	}
+
+	const char* hostname =
+	    freerdp_settings_get_string(rdg->context->settings, FreeRDP_GatewayHostname);
+	if (!hostname)
+		return FALSE;
+
+	char portStr[16] = WINPR_C_ARRAY_INIT;
+	(void)_snprintf(portStr, sizeof(portStr), "%" PRIu16, udpPort);
+
+	struct addrinfo hints = WINPR_C_ARRAY_INIT;
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_DGRAM;
+	struct addrinfo* result = nullptr;
+	if ((getaddrinfo(hostname, portStr, &hints, &result) != 0) || !result)
+		return FALSE;
+
+	BOOL rc = FALSE;
+	if (result->ai_addrlen <= sizeof(*address))
+	{
+		memcpy(address, result->ai_addr, result->ai_addrlen);
+		*length = result->ai_addrlen;
+		rc = TRUE;
+	}
+	freeaddrinfo(result);
+	return rc;
+}
+
+BOOL rdg_get_udp_info(rdpRdg* rdg, rdpGatewayUdpInfo* info)
+{
+	WINPR_ASSERT(info);
+	const rdpGatewayUdpInfo empty = WINPR_C_ARRAY_INIT;
+	*info = empty;
+
+	if (!rdg || !rdg->context || !rdg->context->settings)
+		return FALSE;
+	if ((rdg->state != RDG_CLIENT_STATE_OPENED) || !rdg->udpSupported || (rdg->udpPort == 0) ||
+	    !rdg->udpAuthnCookie || (rdg->udpAuthnCookieLength == 0))
+		return FALSE;
+	if (!rdg->tlsOut || !rdg->tlsOut->PublicKey || (rdg->tlsOut->PublicKeyLength == 0))
+		return FALSE;
+
+	if (!rdg_resolve_udp_address(rdg, rdg->udpPort, &info->address, &info->addressLength))
+	{
+		WLog_Print(rdg->log, WLOG_WARN, "unable to determine RD Gateway UDP address");
+		return FALSE;
+	}
+
+	const rdpSettings* settings = rdg->context->settings;
+	info->udpPort = rdg->udpPort;
+	info->targetPort =
+	    WINPR_ASSERTING_INT_CAST(UINT16, freerdp_settings_get_uint32(settings, FreeRDP_ServerPort));
+	info->gatewayHostname = freerdp_settings_get_string(settings, FreeRDP_GatewayHostname);
+	info->gatewayPublicKey = rdg->tlsOut->PublicKey;
+	info->gatewayPublicKeyLength = rdg->tlsOut->PublicKeyLength;
+	info->authnCookie = rdg->udpAuthnCookie;
+	info->authnCookieLength = rdg->udpAuthnCookieLength;
+	info->tlsSecLevel = freerdp_settings_get_uint32(settings, FreeRDP_TlsSecLevel);
+	info->hasCorrelationId = rdg->hasCorrelationId;
+	if (rdg->hasCorrelationId)
+		memcpy(info->correlationId, rdg->correlationId, sizeof(info->correlationId));
+	return TRUE;
 }

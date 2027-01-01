@@ -17,103 +17,136 @@
  * limitations under the License.
  */
 
-#ifdef HAVE_CONFIG_H
-#include "config.h"
-#endif
+#include <freerdp/config.h>
 
-#include <stddef.h>
-#include <errno.h>
+#include <signal.h>
 #include <string.h>
 
 #include <winpr/crt.h>
+#include <winpr/debug.h>
 
 #include <freerdp/utils/signal.h>
 #include <freerdp/log.h>
 
-#define TAG FREERDP_TAG("utils")
+#include "platform_signal.h"
 
-#ifdef _WIN32
+#define TAG FREERDP_TAG("utils.signal")
 
-int freerdp_handle_signals(void)
+#if defined(_WIN32)
+const char* strsignal(int signum);
+#endif
+
+BOOL fsig_handlers_registered = FALSE;
+
+typedef struct
 {
-	errno = ENOSYS;
-	return -1;
-}
+	void* context;
+	freerdp_signal_handler_t handler;
+} cleanup_handler_t;
 
-#else
+static size_t cleanup_handler_count = 0;
+static cleanup_handler_t cleanup_handlers[20] = WINPR_C_ARRAY_INIT;
 
-#include <pthread.h>
+/* A termination signal, once caught, is remembered: a cleanup handler added after it (the
+ * connect's abort, added when a connection starts) runs at once. Without this, a signal that
+ * comes while a client is still starting is lost, and the client connects anyway. */
+static volatile sig_atomic_t fsig_terminating = 0;
+static volatile sig_atomic_t fsig_terminating_signum = 0;
 
-volatile sig_atomic_t terminal_needs_reset = 0;
-int terminal_fildes = 0;
-struct termios orig_flags;
-struct termios new_flags;
-
-static void fatal_handler(int signum)
+void fsig_term_handler(int signum)
 {
-	struct sigaction default_sigaction;
-	sigset_t this_mask;
-	WLog_INFO(TAG, "Caught signal '%s' [%d]", strsignal(signum), signum);
+	static BOOL recursive = FALSE;
 
-	if (terminal_needs_reset)
-		tcsetattr(terminal_fildes, TCSAFLUSH, &orig_flags);
+	/* first, and async-signal-safe: plain stores to sig_atomic_t */
+	fsig_terminating_signum = signum;
+	fsig_terminating = 1;
 
-	default_sigaction.sa_handler = SIG_DFL;
-	sigfillset(&(default_sigaction.sa_mask));
-	default_sigaction.sa_flags = 0;
-	sigaction(signum, &default_sigaction, NULL);
-	sigemptyset(&this_mask);
-	sigaddset(&this_mask, signum);
-	pthread_sigmask(SIG_UNBLOCK, &this_mask, NULL);
-	raise(signum);
-}
-
-const int fatal_signals[] = { SIGABRT,   SIGALRM, SIGBUS,  SIGFPE,  SIGHUP,  SIGILL,
-	                          SIGINT,    SIGKILL, SIGQUIT, SIGSEGV, SIGSTOP, SIGTERM,
-	                          SIGTSTP,   SIGTTIN, SIGTTOU, SIGUSR1, SIGUSR2,
-#ifdef SIGPOLL
-	                          SIGPOLL,
-#endif
-#ifdef SIGPROF
-	                          SIGPROF,
-#endif
-#ifdef SIGSYS
-	                          SIGSYS,
-#endif
-	                          SIGTRAP,
-#ifdef SIGVTALRM
-	                          SIGVTALRM,
-#endif
-	                          SIGXCPU,   SIGXFSZ };
-
-int freerdp_handle_signals(void)
-{
-	size_t signal_index;
-	sigset_t orig_set;
-	struct sigaction orig_sigaction;
-	struct sigaction fatal_sigaction;
-	WLog_DBG(TAG, "Registering signal hook...");
-	sigfillset(&(fatal_sigaction.sa_mask));
-	sigdelset(&(fatal_sigaction.sa_mask), SIGCONT);
-	pthread_sigmask(SIG_BLOCK, &(fatal_sigaction.sa_mask), &orig_set);
-	fatal_sigaction.sa_handler = fatal_handler;
-	fatal_sigaction.sa_flags = 0;
-
-	for (signal_index = 0; signal_index < ARRAYSIZE(fatal_signals); signal_index++)
+	if (!recursive)
 	{
-		if (sigaction(fatal_signals[signal_index], NULL, &orig_sigaction) == 0)
+		recursive = TRUE;
+		// NOLINTNEXTLINE(concurrency-mt-unsafe)
+		WLog_ERR(TAG, "Caught signal '%s' [%d]", strsignal(signum), signum);
+	}
+
+	fsig_lock();
+	for (size_t x = 0; x < cleanup_handler_count; x++)
+	{
+		const cleanup_handler_t empty = WINPR_C_ARRAY_INIT;
+		cleanup_handler_t* cur = &cleanup_handlers[x];
+		if (cur->handler)
 		{
-			if (orig_sigaction.sa_handler != SIG_IGN)
+			// NOLINTNEXTLINE(concurrency-mt-unsafe)
+			cur->handler(signum, strsignal(signum), cur->context);
+		}
+		*cur = empty;
+	}
+	cleanup_handler_count = 0;
+	fsig_unlock();
+}
+
+BOOL freerdp_add_signal_cleanup_handler(void* context, freerdp_signal_handler_t handler)
+{
+	BOOL rc = FALSE;
+	BOOL run_now = FALSE;
+	int signum = 0;
+	fsig_lock();
+	if (fsig_handlers_registered)
+	{
+		/* Checked under the lock: fsig_term_handler sets the flag before it takes the lock, so a
+		 * handler is either stored here and run by fsig_term_handler, or run below, never both. */
+		if (fsig_terminating)
+		{
+			run_now = TRUE;
+			signum = fsig_terminating_signum;
+		}
+		else if (cleanup_handler_count < ARRAYSIZE(cleanup_handlers))
+		{
+			cleanup_handler_t* cur = &cleanup_handlers[cleanup_handler_count++];
+			cur->context = context;
+			cur->handler = handler;
+		}
+		else
+			WLog_WARN(TAG, "Failed to register cleanup handler, only %" PRIuz " handlers supported",
+			          ARRAYSIZE(cleanup_handlers));
+	}
+	rc = TRUE;
+	fsig_unlock();
+
+	if (run_now && handler)
+	{
+		// NOLINTNEXTLINE(concurrency-mt-unsafe)
+		WLog_INFO(TAG, "Signal '%s' [%d] came before this cleanup handler: running it now",
+		          strsignal(signum), signum);
+		// NOLINTNEXTLINE(concurrency-mt-unsafe)
+		handler(signum, strsignal(signum), context);
+	}
+	return rc;
+}
+
+BOOL freerdp_del_signal_cleanup_handler(void* context, freerdp_signal_handler_t handler)
+{
+	BOOL rc = FALSE;
+	fsig_lock();
+	if (fsig_handlers_registered)
+	{
+		for (size_t x = 0; x < cleanup_handler_count; x++)
+		{
+			cleanup_handler_t* cur = &cleanup_handlers[x];
+			if ((cur->context == context) && (cur->handler == handler))
 			{
-				sigaction(fatal_signals[signal_index], &fatal_sigaction, NULL);
+				const cleanup_handler_t empty = WINPR_C_ARRAY_INIT;
+				for (size_t y = x + 1; y < cleanup_handler_count; y++)
+				{
+					*cur++ = cleanup_handlers[y];
+				}
+
+				*cur = empty;
+				cleanup_handler_count--;
+				break;
 			}
 		}
 	}
-
-	pthread_sigmask(SIG_SETMASK, &orig_set, NULL);
-	/* Ignore SIGPIPE signal. */
-	signal(SIGPIPE, SIG_IGN);
-	return 0;
+	rc = TRUE;
+	fsig_unlock();
+	return rc;
 }
-
-#endif

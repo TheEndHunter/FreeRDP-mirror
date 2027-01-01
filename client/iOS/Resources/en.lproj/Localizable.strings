@@ -28,9 +28,18 @@
 /* Advanced Settings title */
 "Advanced Settings" = "Advanced Settings";
 
-/* Automatic protocl security selection
+/* Automatic protocol security selection
    Screen resolution selector: Automatic resolution (full screen on iPad, reasonable size on iPhone) */
 "Automatic" = "Automatic";
+
+/* Screen resolution selector: Automatic resolution at 75% of the screen's pixel size (larger text) */
+"Automatic (75%)" = "Automatic (75%)";
+
+/* Screen resolution selector: Automatic resolution at 50% of the screen's pixel size (larger text) */
+"Automatic (50%)" = "Automatic (50%)";
+
+/* Avoid Screen Edges UI setting */
+"Avoid Screen Edges" = "Avoid Screen Edges";
 
 /* Bookmark data validation: label blank title. */
 "Bookmark labels cannot be blank" = "Bookmark labels cannot be blank";
@@ -73,6 +82,16 @@
 /* Desktop composition performance setting */
 "Desktop Composition" = "Desktop Composition";
 
+/* Disconnect Button
+   Session toolbar button */
+"Disconnect" = "Disconnect";
+
+/* Disconnect confirmation title */
+"Disconnect from this session?" = "Disconnect from this session?";
+
+/* Sound selection: do not play sound */
+"Do not play" = "Do not play";
+
 /* 'Domain': Bookmark domain
    Credentials Input Domain hint */
 "Domain" = "Domain";
@@ -101,10 +120,6 @@
 /* Custom Screen Height */
 "Height" = "Height";
 
-/* Help Controller title
-   Tabbar item help */
-"Help" = "Help";
-
 /* Button title 'Hide' */
 "Hide" = "Hide";
 
@@ -130,6 +145,9 @@
 /* Verify certificate view issuer label */
 "Issuer:" = "Issuer:";
 
+/* Session toolbar button */
+"Keyboard" = "Keyboard";
+
 /* 'Label': Bookmark label */
 "Label" = "Label";
 
@@ -139,6 +157,9 @@
 
 /* TSX Connect logout button */
 "Logout" = "Logout";
+
+/* Session toolbar button */
+"Menu" = "Menu";
 
 /* Menu Animations performance setting */
 "Menu Animation" = "Menu Animation";
@@ -178,6 +199,12 @@
 /* 'Performance Settings': performance settings header */
 "Performance Settings" = "Performance Settings";
 
+/* Sound selection: play on this device */
+"Play on Device" = "Play on Device";
+
+/* Sound selection: play on the remote computer */
+"Play on Server" = "Play on Server";
+
 /* Bookmark data validation: label blank message. */
 "Please enter the short description of this bookmark that will appear in the bookmark list." = "Please enter the short description of this bookmark that will appear in the bookmark list.";
 
@@ -193,6 +220,9 @@
 /* Incomplete bookmark error message */
 "Press 'Cancel' to abort!\nPress 'Continue' to specify the required fields!" = "Press 'Cancel' to abort!\nPress 'Continue' to specify the required fields!";
 
+/* Connecting progress view - reconnect label */
+"Reconnecting" = "Reconnecting";
+
 /* 'Remote Program': Bookmark remote program settings */
 "Remote Program" = "Remote Program";
 
@@ -205,7 +235,7 @@
 /* 'Screen': Bookmark Screen settings */
 "Screen" = "Screen";
 
-/* 'Security': Bookmark protocl security settings */
+/* 'Security': Bookmark protocol security settings */
 "Security" = "Security";
 
 /* Server Certificate Handling section title */
@@ -215,6 +245,9 @@
    App Settings title
    Tabbar item settings */
 "Settings" = "Settings";
+
+/* 'Sound': Bookmark sound settings */
+"Sound" = "Sound";
 
 /* Swap Mouse Button UI setting */
 "Swap Mouse Buttons" = "Swap Mouse Buttons";
@@ -271,4 +304,3 @@
 
 /* Save connection settings message */
 "Your connection settings have not been saved. Do you want to save them to a new bookmark?" = "Your connection settings have not been saved. Do you want to save them to a new bookmark?";
-

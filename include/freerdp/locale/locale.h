@@ -30,6 +30,9 @@
 #include <freerdp/api.h>
 #include <freerdp/types.h>
 
+/** @defgroup keyboard-identifiers Keyboard Layout Identifiers
+ *  @{
+ */
 #define AFRIKAANS 0x0436
 #define ALBANIAN 0x041C
 #define ALSATIAN 0x0484
@@ -62,6 +65,7 @@
 #define BRETON 0x047E
 #define BULGARIAN 0x0402
 #define CATALAN 0x0403
+#define CHEROKEE 0x045C
 #define CHINESE_TAIWAN 0x0404
 #define CHINESE_PRC 0x0804
 #define CHINESE_HONG_KONG 0x0C04
@@ -113,12 +117,14 @@
 #define GREEK 0x0408
 #define GREENLANDIC 0x046F
 #define GUJARATI 0x0447
+#define HAWAIIAN 0x0475
 #define HEBREW 0x040D
 #define HINDI 0x0439
 #define HUNGARIAN 0x040E
 #define ICELANDIC 0x040F
 #define IGBO 0x0470
 #define INDONESIAN 0x0421
+#define INUKTITUT 0x045D
 #define IRISH 0x083C
 #define ITALIAN_STANDARD 0x0410
 #define ITALIAN_SWISS 0x0810
@@ -146,6 +152,7 @@
 #define MARATHI 0x044E
 #define MOHAWK 0x047C
 #define MONGOLIAN 0x0450
+#define MYANMAR 0x0455
 #define NEPALI 0x0461
 #define NORWEGIAN_BOKMAL 0x0414
 #define NORWEGIAN_NYNORSK 0x0814
@@ -229,15 +236,73 @@
 #define YI 0x0478
 #define YORUBA 0x046A
 #define ZULU 0x0435
+/** @} */
+
+#define LOCALE_LANGUAGE_LEN 6 /** @since version 3.6.0 */
+#define LOCALE_COUNTRY_LEN 10 /** @since version 3.6.0 */
 
 #ifdef __cplusplus
 extern "C"
 {
 #endif
 
+	/**
+	 *  @brief A SYSTEM_LOCALE holding details about a locale
+	 *  @since version 3.6.0
+	 */
+	typedef struct
+	{
+		char language[LOCALE_LANGUAGE_LEN]; /* Two or three letter language code */
+		char country[LOCALE_COUNTRY_LEN]; /* Two or three letter country code (Sometimes with Cyrl_
+		                                     prefix) */
+		DWORD code;                       /* 32-bit unsigned integer corresponding to the locale */
+	} SYSTEM_LOCALE;
+
+	WINPR_ATTR_NODISCARD
 	FREERDP_API DWORD freerdp_get_system_locale_id(void);
+
+	WINPR_ATTR_NODISCARD
 	FREERDP_API const char* freerdp_get_system_locale_name_from_id(DWORD localeId);
+
 	FREERDP_API int freerdp_detect_keyboard_layout_from_system_locale(DWORD* keyboardLayoutId);
+
+	/** @brief Try to guess the keyboard layout ID from a given locale string (e.g. de_AT)
+	 *
+	 *  @param localestr The locale string to use for detection
+	 *
+	 *  @return \b negative in case of an error, or a keyboard layout id otherwise
+	 *  @since version 3.14.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API int64_t freerdp_detect_keyboard_layout_from_locale(const char* localestr);
+
+	/**
+	 * @brief Query the list of supported system locales
+	 * @param count A pointer to hold the number of locales found
+	 * @return A pointer to @ref SYSTEM_LOCALE or \b nullptr in case none found
+	 * @since version 3.6.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API const SYSTEM_LOCALE* freerdp_get_system_locale_list(size_t* count);
+
+	/**
+	 * @brief Query the list of system locales and return a matching one
+	 *
+	 * @param locale A locale string to query
+	 * @return A locale index >= 0 in case of success, <0 for failure
+	 * @since version 3.6.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API INT64 freerdp_get_locale_id_from_string(const char* locale);
+
+	/**
+	 * @brief Return the default @ref keyboard-identifiers for a provided locale
+	 * @param locale The locale to query
+	 * @return The @ref keyboard-identifiers to use
+	 * @since version 3.6.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API DWORD freerdp_get_keyboard_default_layout_for_locale(DWORD locale);
 
 #ifdef __cplusplus
 }

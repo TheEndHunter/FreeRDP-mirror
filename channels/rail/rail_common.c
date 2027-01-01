@@ -27,37 +27,72 @@
 
 #define TAG CHANNELS_TAG("rail.common")
 
-static const char* const RAIL_ORDER_TYPE_STRINGS[] = { "",
-	                                                   "Execute",
-	                                                   "Activate",
-	                                                   "System Parameters Update",
-	                                                   "System Command",
-	                                                   "Handshake",
-	                                                   "Notify Event",
-	                                                   "",
-	                                                   "Window Move",
-	                                                   "Local Move/Size",
-	                                                   "Min Max Info",
-	                                                   "Client Status",
-	                                                   "System Menu",
-	                                                   "Language Bar Info",
-	                                                   "Get Application ID Request",
-	                                                   "Get Application ID Response",
-	                                                   "Execute Result",
-	                                                   "",
-	                                                   "",
-	                                                   "",
-	                                                   "",
-	                                                   "",
-	                                                   "" };
-
 const char* rail_get_order_type_string(UINT16 orderType)
 {
-	UINT32 index = ((orderType & 0xF0) >> 3) + (orderType & 0x0F);
-	if (index >= ARRAYSIZE(RAIL_ORDER_TYPE_STRINGS))
-		return "UNKNOWN";
+	switch (orderType)
+	{
+		case TS_RAIL_ORDER_EXEC:
+			return "TS_RAIL_ORDER_EXEC";
+		case TS_RAIL_ORDER_ACTIVATE:
+			return "TS_RAIL_ORDER_ACTIVATE";
+		case TS_RAIL_ORDER_SYSPARAM:
+			return "TS_RAIL_ORDER_SYSPARAM";
+		case TS_RAIL_ORDER_SYSCOMMAND:
+			return "TS_RAIL_ORDER_SYSCOMMAND";
+		case TS_RAIL_ORDER_HANDSHAKE:
+			return "TS_RAIL_ORDER_HANDSHAKE";
+		case TS_RAIL_ORDER_NOTIFY_EVENT:
+			return "TS_RAIL_ORDER_NOTIFY_EVENT";
+		case TS_RAIL_ORDER_WINDOWMOVE:
+			return "TS_RAIL_ORDER_WINDOWMOVE";
+		case TS_RAIL_ORDER_LOCALMOVESIZE:
+			return "TS_RAIL_ORDER_LOCALMOVESIZE";
+		case TS_RAIL_ORDER_MINMAXINFO:
+			return "TS_RAIL_ORDER_MINMAXINFO";
+		case TS_RAIL_ORDER_CLIENTSTATUS:
+			return "TS_RAIL_ORDER_CLIENTSTATUS";
+		case TS_RAIL_ORDER_SYSMENU:
+			return "TS_RAIL_ORDER_SYSMENU";
+		case TS_RAIL_ORDER_LANGBARINFO:
+			return "TS_RAIL_ORDER_LANGBARINFO";
+		case TS_RAIL_ORDER_GET_APPID_REQ:
+			return "TS_RAIL_ORDER_GET_APPID_REQ";
+		case TS_RAIL_ORDER_GET_APPID_RESP:
+			return "TS_RAIL_ORDER_GET_APPID_RESP";
+		case TS_RAIL_ORDER_TASKBARINFO:
+			return "TS_RAIL_ORDER_TASKBARINFO";
+		case TS_RAIL_ORDER_LANGUAGEIMEINFO:
+			return "TS_RAIL_ORDER_LANGUAGEIMEINFO";
+		case TS_RAIL_ORDER_COMPARTMENTINFO:
+			return "TS_RAIL_ORDER_COMPARTMENTINFO";
+		case TS_RAIL_ORDER_HANDSHAKE_EX:
+			return "TS_RAIL_ORDER_HANDSHAKE_EX";
+		case TS_RAIL_ORDER_ZORDER_SYNC:
+			return "TS_RAIL_ORDER_ZORDER_SYNC";
+		case TS_RAIL_ORDER_CLOAK:
+			return "TS_RAIL_ORDER_CLOAK";
+		case TS_RAIL_ORDER_POWER_DISPLAY_REQUEST:
+			return "TS_RAIL_ORDER_POWER_DISPLAY_REQUEST";
+		case TS_RAIL_ORDER_SNAP_ARRANGE:
+			return "TS_RAIL_ORDER_SNAP_ARRANGE";
+		case TS_RAIL_ORDER_GET_APPID_RESP_EX:
+			return "TS_RAIL_ORDER_GET_APPID_RESP_EX";
+		case TS_RAIL_ORDER_EXEC_RESULT:
+			return "TS_RAIL_ORDER_EXEC_RESULT";
+		case TS_RAIL_ORDER_TEXTSCALEINFO:
+			return "TS_RAIL_ORDER_TEXTSCALEINFO";
+		case TS_RAIL_ORDER_CARETBLINKINFO:
+			return "TS_RAIL_ORDER_CARETBLINKINFO";
+		default:
+			return "TS_RAIL_ORDER_UNKNOWN";
+	}
+}
 
-	return RAIL_ORDER_TYPE_STRINGS[index];
+const char* rail_get_order_type_string_full(UINT16 orderType, char* buffer, size_t length)
+{
+	(void)_snprintf(buffer, length, "%s[0x%04" PRIx16 "]", rail_get_order_type_string(orderType),
+	                orderType);
+	return buffer;
 }
 
 /**
@@ -70,27 +105,46 @@ UINT rail_read_pdu_header(wStream* s, UINT16* orderType, UINT16* orderLength)
 	if (!s || !orderType || !orderLength)
 		return ERROR_INVALID_PARAMETER;
 
-	if (Stream_GetRemainingLength(s) < 4)
+	if (!Stream_CheckAndLogRequiredLength(TAG, s, 4))
 		return ERROR_INVALID_DATA;
 
 	Stream_Read_UINT16(s, *orderType);   /* orderType (2 bytes) */
 	Stream_Read_UINT16(s, *orderLength); /* orderLength (2 bytes) */
+	if (*orderLength < RAIL_PDU_HEADER_LENGTH)
+	{
+		WLog_ERR(TAG, "invalid order length %" PRIu16 " < RAIL_PDU_HEADER_LENGTH(%u)", *orderLength,
+		         RAIL_PDU_HEADER_LENGTH);
+		return ERROR_INVALID_DATA;
+	}
+
+	if (!Stream_CheckAndLogRequiredLength(TAG, s, *orderLength - RAIL_PDU_HEADER_LENGTH))
+		return ERROR_INVALID_DATA;
+
+	if (*orderLength > RAIL_PDU_MAX_LENGTH)
+	{
+		WLog_ERR(TAG, "invalid order length %" PRIu16 " < RAIL_PDU_MAX_LENGTH(%llu)", *orderLength,
+		         RAIL_PDU_MAX_LENGTH);
+		return ERROR_INVALID_DATA;
+	}
+
 	return CHANNEL_RC_OK;
 }
 
-void rail_write_pdu_header(wStream* s, UINT16 orderType, UINT16 orderLength)
+BOOL rail_write_pdu_header(wStream* s, UINT16 orderType, UINT16 orderLength)
 {
+	if (!Stream_EnsureRemainingCapacity(s, 4))
+		return FALSE;
 	Stream_Write_UINT16(s, orderType);   /* orderType (2 bytes) */
 	Stream_Write_UINT16(s, orderLength); /* orderLength (2 bytes) */
+	return TRUE;
 }
 
 wStream* rail_pdu_init(size_t length)
 {
-	wStream* s;
-	s = Stream_New(NULL, length + RAIL_PDU_HEADER_LENGTH);
+	wStream* s = Stream_New(nullptr, length + RAIL_PDU_HEADER_LENGTH);
 
 	if (!s)
-		return NULL;
+		return nullptr;
 
 	Stream_Seek(s, RAIL_PDU_HEADER_LENGTH);
 	return s;
@@ -103,7 +157,7 @@ wStream* rail_pdu_init(size_t length)
  */
 UINT rail_read_handshake_order(wStream* s, RAIL_HANDSHAKE_ORDER* handshake)
 {
-	if (Stream_GetRemainingLength(s) < 4)
+	if (!Stream_CheckAndLogRequiredLength(TAG, s, 4))
 		return ERROR_INVALID_DATA;
 
 	Stream_Read_UINT32(s, handshake->buildNumber); /* buildNumber (4 bytes) */
@@ -112,6 +166,9 @@ UINT rail_read_handshake_order(wStream* s, RAIL_HANDSHAKE_ORDER* handshake)
 
 void rail_write_handshake_order(wStream* s, const RAIL_HANDSHAKE_ORDER* handshake)
 {
+	WINPR_ASSERT(s);
+	WINPR_ASSERT(handshake);
+	WINPR_ASSERT(Stream_EnsureRemainingCapacity(s, 4));
 	Stream_Write_UINT32(s, handshake->buildNumber); /* buildNumber (4 bytes) */
 }
 
@@ -122,7 +179,7 @@ void rail_write_handshake_order(wStream* s, const RAIL_HANDSHAKE_ORDER* handshak
  */
 UINT rail_read_handshake_ex_order(wStream* s, RAIL_HANDSHAKE_EX_ORDER* handshakeEx)
 {
-	if (Stream_GetRemainingLength(s) < 8)
+	if (!Stream_CheckAndLogRequiredLength(TAG, s, 8))
 		return ERROR_INVALID_DATA;
 
 	Stream_Read_UINT32(s, handshakeEx->buildNumber);        /* buildNumber (4 bytes) */
@@ -132,57 +189,12 @@ UINT rail_read_handshake_ex_order(wStream* s, RAIL_HANDSHAKE_EX_ORDER* handshake
 
 void rail_write_handshake_ex_order(wStream* s, const RAIL_HANDSHAKE_EX_ORDER* handshakeEx)
 {
+	WINPR_ASSERT(s);
+	WINPR_ASSERT(handshakeEx);
+	WINPR_ASSERT(Stream_EnsureRemainingCapacity(s, 8));
+
 	Stream_Write_UINT32(s, handshakeEx->buildNumber);        /* buildNumber (4 bytes) */
 	Stream_Write_UINT32(s, handshakeEx->railHandshakeFlags); /* railHandshakeFlags (4 bytes) */
-}
-
-/**
- * Function description
- *
- * @return 0 on success, otherwise a Win32 error code
- */
-UINT rail_write_unicode_string(wStream* s, const RAIL_UNICODE_STRING* unicode_string)
-{
-	if (!s || !unicode_string)
-		return ERROR_INVALID_PARAMETER;
-
-	if (!Stream_EnsureRemainingCapacity(s, 2 + unicode_string->length))
-	{
-		WLog_ERR(TAG, "Stream_EnsureRemainingCapacity failed!");
-		return CHANNEL_RC_NO_MEMORY;
-	}
-
-	Stream_Write_UINT16(s, unicode_string->length);                  /* cbString (2 bytes) */
-	Stream_Write(s, unicode_string->string, unicode_string->length); /* string */
-	return CHANNEL_RC_OK;
-}
-
-/**
- * Function description
- *
- * @return 0 on success, otherwise a Win32 error code
- */
-UINT rail_write_unicode_string_value(wStream* s, const RAIL_UNICODE_STRING* unicode_string)
-{
-	size_t length;
-
-	if (!s || !unicode_string)
-		return ERROR_INVALID_PARAMETER;
-
-	length = unicode_string->length;
-
-	if (length > 0)
-	{
-		if (!Stream_EnsureRemainingCapacity(s, length))
-		{
-			WLog_ERR(TAG, "Stream_EnsureRemainingCapacity failed!");
-			return CHANNEL_RC_NO_MEMORY;
-		}
-
-		Stream_Write(s, unicode_string->string, length); /* string */
-	}
-
-	return CHANNEL_RC_OK;
 }
 
 /**
@@ -195,7 +207,7 @@ static UINT rail_read_high_contrast(wStream* s, RAIL_HIGH_CONTRAST* highContrast
 	if (!s || !highContrast)
 		return ERROR_INVALID_PARAMETER;
 
-	if (Stream_GetRemainingLength(s) < 8)
+	if (!Stream_CheckAndLogRequiredLength(TAG, s, 8))
 		return ERROR_INVALID_DATA;
 
 	Stream_Read_UINT32(s, highContrast->flags);             /* flags (4 bytes) */
@@ -213,7 +225,7 @@ static UINT rail_read_high_contrast(wStream* s, RAIL_HIGH_CONTRAST* highContrast
  */
 static UINT rail_write_high_contrast(wStream* s, const RAIL_HIGH_CONTRAST* highContrast)
 {
-	UINT32 colorSchemeLength;
+	UINT32 colorSchemeLength = 0;
 
 	if (!s || !highContrast)
 		return ERROR_INVALID_PARAMETER;
@@ -237,7 +249,7 @@ static UINT rail_read_filterkeys(wStream* s, TS_FILTERKEYS* filterKeys)
 	if (!s || !filterKeys)
 		return ERROR_INVALID_PARAMETER;
 
-	if (Stream_GetRemainingLength(s) < 20)
+	if (!Stream_CheckAndLogRequiredLength(TAG, s, 20))
 		return ERROR_INVALID_DATA;
 
 	Stream_Read_UINT32(s, filterKeys->Flags);
@@ -276,17 +288,14 @@ static UINT rail_write_filterkeys(wStream* s, const TS_FILTERKEYS* filterKeys)
  */
 UINT rail_read_sysparam_order(wStream* s, RAIL_SYSPARAM_ORDER* sysparam, BOOL extendedSpiSupported)
 {
-	BYTE body;
+	BYTE body = 0;
 	UINT error = CHANNEL_RC_OK;
 
 	if (!s || !sysparam)
 		return ERROR_INVALID_PARAMETER;
 
-	if (Stream_GetRemainingLength(s) < 5)
-	{
-		WLog_ERR(TAG, "Stream_GetRemainingLength failed!");
+	if (!Stream_CheckAndLogRequiredLength(TAG, s, 5))
 		return ERROR_INVALID_DATA;
-	}
 
 	Stream_Read_UINT32(s, sysparam->param); /* systemParam (4 bytes) */
 
@@ -322,11 +331,8 @@ UINT rail_read_sysparam_order(wStream* s, RAIL_SYSPARAM_ORDER* sysparam, BOOL ex
 		case SPI_SET_WORK_AREA:
 			sysparam->params |= SPI_MASK_SET_WORK_AREA;
 
-			if (Stream_GetRemainingLength(s) < 8)
-			{
-				WLog_ERR(TAG, "Stream_GetRemainingLength failed!");
+			if (!Stream_CheckAndLogRequiredLength(TAG, s, 8))
 				return ERROR_INVALID_DATA;
-			}
 
 			Stream_Read_UINT16(s, sysparam->workArea.left);   /* left (2 bytes) */
 			Stream_Read_UINT16(s, sysparam->workArea.top);    /* top (2 bytes) */
@@ -337,11 +343,8 @@ UINT rail_read_sysparam_order(wStream* s, RAIL_SYSPARAM_ORDER* sysparam, BOOL ex
 		case SPI_DISPLAY_CHANGE:
 			sysparam->params |= SPI_MASK_DISPLAY_CHANGE;
 
-			if (Stream_GetRemainingLength(s) < 8)
-			{
-				WLog_ERR(TAG, "Stream_GetRemainingLength failed!");
+			if (!Stream_CheckAndLogRequiredLength(TAG, s, 8))
 				return ERROR_INVALID_DATA;
-			}
 
 			Stream_Read_UINT16(s, sysparam->displayChange.left);   /* left (2 bytes) */
 			Stream_Read_UINT16(s, sysparam->displayChange.top);    /* top (2 bytes) */
@@ -352,11 +355,8 @@ UINT rail_read_sysparam_order(wStream* s, RAIL_SYSPARAM_ORDER* sysparam, BOOL ex
 		case SPI_TASKBAR_POS:
 			sysparam->params |= SPI_MASK_TASKBAR_POS;
 
-			if (Stream_GetRemainingLength(s) < 8)
-			{
-				WLog_ERR(TAG, "Stream_GetRemainingLength failed!");
+			if (!Stream_CheckAndLogRequiredLength(TAG, s, 8))
 				return ERROR_INVALID_DATA;
-			}
 
 			Stream_Read_UINT16(s, sysparam->taskbarPos.left);   /* left (2 bytes) */
 			Stream_Read_UINT16(s, sysparam->taskbarPos.top);    /* top (2 bytes) */
@@ -366,11 +366,8 @@ UINT rail_read_sysparam_order(wStream* s, RAIL_SYSPARAM_ORDER* sysparam, BOOL ex
 
 		case SPI_SET_HIGH_CONTRAST:
 			sysparam->params |= SPI_MASK_SET_HIGH_CONTRAST;
-			if (Stream_GetRemainingLength(s) < 8)
-			{
-				WLog_ERR(TAG, "Stream_GetRemainingLength failed!");
+			if (!Stream_CheckAndLogRequiredLength(TAG, s, 8))
 				return ERROR_INVALID_DATA;
-			}
 
 			error = rail_read_high_contrast(s, &sysparam->highContrast);
 			break;
@@ -381,11 +378,8 @@ UINT rail_read_sysparam_order(wStream* s, RAIL_SYSPARAM_ORDER* sysparam, BOOL ex
 			if (!extendedSpiSupported)
 				return ERROR_INVALID_DATA;
 
-			if (Stream_GetRemainingLength(s) < 4)
-			{
-				WLog_ERR(TAG, "Stream_GetRemainingLength failed!");
+			if (!Stream_CheckAndLogRequiredLength(TAG, s, 4))
 				return ERROR_INVALID_DATA;
-			}
 
 			Stream_Read_UINT32(s, sysparam->caretWidth);
 
@@ -400,11 +394,8 @@ UINT rail_read_sysparam_order(wStream* s, RAIL_SYSPARAM_ORDER* sysparam, BOOL ex
 			if (!extendedSpiSupported)
 				return ERROR_INVALID_DATA;
 
-			if (Stream_GetRemainingLength(s) < 4)
-			{
-				WLog_ERR(TAG, "Stream_GetRemainingLength failed!");
+			if (!Stream_CheckAndLogRequiredLength(TAG, s, 4))
 				return ERROR_INVALID_DATA;
-			}
 
 			Stream_Read_UINT32(s, sysparam->stickyKeys);
 			break;
@@ -415,11 +406,8 @@ UINT rail_read_sysparam_order(wStream* s, RAIL_SYSPARAM_ORDER* sysparam, BOOL ex
 			if (!extendedSpiSupported)
 				return ERROR_INVALID_DATA;
 
-			if (Stream_GetRemainingLength(s) < 4)
-			{
-				WLog_ERR(TAG, "Stream_GetRemainingLength failed!");
+			if (!Stream_CheckAndLogRequiredLength(TAG, s, 4))
 				return ERROR_INVALID_DATA;
-			}
 
 			Stream_Read_UINT32(s, sysparam->toggleKeys);
 			break;
@@ -430,11 +418,8 @@ UINT rail_read_sysparam_order(wStream* s, RAIL_SYSPARAM_ORDER* sysparam, BOOL ex
 			if (!extendedSpiSupported)
 				return ERROR_INVALID_DATA;
 
-			if (Stream_GetRemainingLength(s) < 20)
-			{
-				WLog_ERR(TAG, "Stream_GetRemainingLength failed!");
+			if (!Stream_CheckAndLogRequiredLength(TAG, s, 20))
 				return ERROR_INVALID_DATA;
-			}
 
 			error = rail_read_filterkeys(s, &sysparam->filterKeys);
 			break;
@@ -458,18 +443,13 @@ UINT rail_read_sysparam_order(wStream* s, RAIL_SYSPARAM_ORDER* sysparam, BOOL ex
 			break;
 	}
 
-	return CHANNEL_RC_OK;
+	return error;
 }
 
-/**
- * Function description
- *
- * @return 0 on success, otherwise a Win32 err2or code
- */
 UINT rail_write_sysparam_order(wStream* s, const RAIL_SYSPARAM_ORDER* sysparam,
                                BOOL extendedSpiSupported)
 {
-	BYTE body;
+	BYTE body = 0;
 	UINT error = CHANNEL_RC_OK;
 
 	if (!s || !sysparam)
@@ -579,5 +559,33 @@ UINT rail_write_sysparam_order(wStream* s, const RAIL_SYSPARAM_ORDER* sysparam,
 
 BOOL rail_is_extended_spi_supported(UINT32 channelFlags)
 {
-	return channelFlags & TS_RAIL_ORDER_HANDSHAKE_EX_FLAGS_EXTENDED_SPI_SUPPORTED;
+	return (channelFlags & TS_RAIL_ORDER_HANDSHAKE_EX_FLAGS_EXTENDED_SPI_SUPPORTED) != 0;
+}
+
+const char* rail_handshake_ex_flags_to_string(UINT32 flags, char* buffer, size_t len)
+{
+	if (len < 1)
+		return nullptr;
+
+	(void)_snprintf(buffer, len, "{");
+	char* fbuffer = &buffer[1];
+	len--;
+
+	if (flags & TS_RAIL_ORDER_HANDSHAKEEX_FLAGS_HIDEF)
+		winpr_str_append("HIDEF", fbuffer, len, "|");
+	if (flags & TS_RAIL_ORDER_HANDSHAKE_EX_FLAGS_EXTENDED_SPI_SUPPORTED)
+		winpr_str_append("EXTENDED_SPI_SUPPORTED", fbuffer, len, "|");
+	if (flags & TS_RAIL_ORDER_HANDSHAKE_EX_FLAGS_SNAP_ARRANGE_SUPPORTED)
+		winpr_str_append("SNAP_ARRANGE_SUPPORTED", fbuffer, len, "|");
+	if (flags & TS_RAIL_ORDER_HANDSHAKE_EX_FLAGS_TEXT_SCALE_SUPPORTED)
+		winpr_str_append("TEXT_SCALE_SUPPORTED", fbuffer, len, "|");
+	if (flags & TS_RAIL_ORDER_HANDSHAKE_EX_FLAGS_CARET_BLINK_SUPPORTED)
+		winpr_str_append("CARET_BLINK_SUPPORTED", fbuffer, len, "|");
+	if (flags & TS_RAIL_ORDER_HANDSHAKE_EX_FLAGS_EXTENDED_SPI_2_SUPPORTED)
+		winpr_str_append("EXTENDED_SPI_2_SUPPORTED", fbuffer, len, "|");
+
+	char number[16] = WINPR_C_ARRAY_INIT;
+	(void)_snprintf(number, sizeof(number), "[0x%08" PRIx32 "]", flags);
+	winpr_str_append(number, buffer, len, "}");
+	return buffer;
 }

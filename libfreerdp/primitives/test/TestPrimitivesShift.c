@@ -12,9 +12,7 @@
  * permissions and limitations under the License.
  */
 
-#ifdef HAVE_CONFIG_H
-#include "config.h"
-#endif
+#include <freerdp/config.h>
 
 #include <winpr/sysinfo.h>
 #include "prim_test.h"
@@ -23,12 +21,14 @@
 
 static BOOL test_lShift_16s_func(void)
 {
-	pstatus_t status;
-	INT16 ALIGN(src[FUNC_TEST_SIZE + 3]);
-	INT16 ALIGN(d1[FUNC_TEST_SIZE + 3]);
-	UINT32 val;
-	winpr_RAND((BYTE*)&val, sizeof(val));
-	winpr_RAND((BYTE*)src, sizeof(src));
+	pstatus_t status = 0;
+	INT16 src[FUNC_TEST_SIZE + 3] = WINPR_C_ARRAY_INIT;
+	INT16 d1[FUNC_TEST_SIZE + 3] = WINPR_C_ARRAY_INIT;
+	UINT32 val = 0;
+	if (winpr_RAND(&val, sizeof(val)) < 0)
+		return FALSE;
+	if (winpr_RAND(src, sizeof(src)) < 0)
+		return FALSE;
 	val = val % 16;
 	/* Negative tests */
 	status = generic->lShiftC_16s(src + 1, 16, d1 + 1, FUNC_TEST_SIZE);
@@ -60,20 +60,68 @@ static BOOL test_lShift_16s_func(void)
 
 	status = optimized->lShiftC_16s(src + 1, val, d1 + 2, FUNC_TEST_SIZE);
 
-	if (status != PRIMITIVES_SUCCESS)
+	return (status == PRIMITIVES_SUCCESS);
+}
+
+static BOOL test_lShift_16s_inplace_func(void)
+{
+	const UINT32 lengths[] = { 1, 7, 15, 16, 17, 33, FUNC_TEST_SIZE };
+	INT16 d1[FUNC_TEST_SIZE + 3] = WINPR_C_ARRAY_INIT;
+	INT16 d2[FUNC_TEST_SIZE + 3] = WINPR_C_ARRAY_INIT;
+
+	if (winpr_RAND(d1, sizeof(d1)) < 0)
 		return FALSE;
+	memcpy(d2, d1, sizeof(d1));
+
+	/* Negative tests */
+	if (generic->lShiftC_16s_inplace(d1 + 1, 16, FUNC_TEST_SIZE) == PRIMITIVES_SUCCESS)
+		return FALSE;
+	if (optimized->lShiftC_16s_inplace(d2 + 1, 16, FUNC_TEST_SIZE) == PRIMITIVES_SUCCESS)
+		return FALSE;
+	if (memcmp(d1, d2, sizeof(d1)) != 0)
+		return FALSE;
+
+	for (UINT32 val = 0; val < 16; val++)
+	{
+		for (size_t i = 0; i < ARRAYSIZE(lengths); i++)
+		{
+			/* Aligned and unaligned */
+			for (size_t offset = 0; offset < 2; offset++)
+			{
+				if (winpr_RAND(d1, sizeof(d1)) < 0)
+					return FALSE;
+				memcpy(d2, d1, sizeof(d1));
+
+				if (generic->lShiftC_16s_inplace(d1 + offset, val, lengths[i]) !=
+				    PRIMITIVES_SUCCESS)
+					return FALSE;
+				if (optimized->lShiftC_16s_inplace(d2 + offset, val, lengths[i]) !=
+				    PRIMITIVES_SUCCESS)
+					return FALSE;
+				if (memcmp(d1, d2, sizeof(d1)) != 0)
+				{
+					(void)fprintf(stderr,
+					              "lShiftC_16s_inplace mismatch, val=%" PRIu32 " len=%" PRIu32 "\n",
+					              val, lengths[i]);
+					return FALSE;
+				}
+			}
+		}
+	}
 
 	return TRUE;
 }
 
 static BOOL test_lShift_16u_func(void)
 {
-	pstatus_t status;
-	UINT16 ALIGN(src[FUNC_TEST_SIZE + 3]);
-	UINT16 ALIGN(d1[FUNC_TEST_SIZE + 3]);
-	UINT32 val;
-	winpr_RAND((BYTE*)&val, sizeof(val));
-	winpr_RAND((BYTE*)src, sizeof(src));
+	pstatus_t status = 0;
+	UINT16 src[FUNC_TEST_SIZE + 3] = WINPR_C_ARRAY_INIT;
+	UINT16 d1[FUNC_TEST_SIZE + 3] = WINPR_C_ARRAY_INIT;
+	UINT32 val = 0;
+	if (winpr_RAND(&val, sizeof(val)) < 0)
+		return FALSE;
+	if (winpr_RAND(src, sizeof(src)) < 0)
+		return FALSE;
 	val = val % 16;
 
 	/* Negative tests */
@@ -106,20 +154,19 @@ static BOOL test_lShift_16u_func(void)
 
 	status = optimized->lShiftC_16u(src + 1, val, d1 + 2, FUNC_TEST_SIZE);
 
-	if (status != PRIMITIVES_SUCCESS)
-		return FALSE;
-
-	return TRUE;
+	return (status == PRIMITIVES_SUCCESS);
 }
 
 static BOOL test_rShift_16s_func(void)
 {
-	pstatus_t status;
-	INT16 ALIGN(src[FUNC_TEST_SIZE + 3]);
-	INT16 ALIGN(d1[FUNC_TEST_SIZE + 3]);
-	UINT32 val;
-	winpr_RAND((BYTE*)&val, sizeof(val));
-	winpr_RAND((BYTE*)src, sizeof(src));
+	pstatus_t status = 0;
+	INT16 src[FUNC_TEST_SIZE + 3] = WINPR_C_ARRAY_INIT;
+	INT16 d1[FUNC_TEST_SIZE + 3] = WINPR_C_ARRAY_INIT;
+	UINT32 val = 0;
+	if (winpr_RAND(&val, sizeof(val)) < 0)
+		return FALSE;
+	if (winpr_RAND(src, sizeof(src)) < 0)
+		return FALSE;
 	val = val % 16;
 
 	/* Negative Tests */
@@ -152,20 +199,19 @@ static BOOL test_rShift_16s_func(void)
 
 	status = optimized->rShiftC_16s(src + 1, val, d1 + 2, FUNC_TEST_SIZE);
 
-	if (status != PRIMITIVES_SUCCESS)
-		return FALSE;
-
-	return TRUE;
+	return (status == PRIMITIVES_SUCCESS);
 }
 
 static BOOL test_rShift_16u_func(void)
 {
-	pstatus_t status;
-	UINT16 ALIGN(src[FUNC_TEST_SIZE + 3]);
-	UINT16 ALIGN(d1[FUNC_TEST_SIZE + 3]);
-	UINT32 val;
-	winpr_RAND((BYTE*)&val, sizeof(val));
-	winpr_RAND((BYTE*)src, sizeof(src));
+	pstatus_t status = 0;
+	UINT16 src[FUNC_TEST_SIZE + 3] = WINPR_C_ARRAY_INIT;
+	UINT16 d1[FUNC_TEST_SIZE + 3] = WINPR_C_ARRAY_INIT;
+	UINT32 val = 0;
+	if (winpr_RAND(&val, sizeof(val)) < 0)
+		return FALSE;
+	if (winpr_RAND(src, sizeof(src)) < 0)
+		return FALSE;
 	val = val % 16;
 	/* Negative tests */
 	status = generic->rShiftC_16u(src + 1, 16, d1 + 1, FUNC_TEST_SIZE);
@@ -197,22 +243,20 @@ static BOOL test_rShift_16u_func(void)
 
 	status = optimized->rShiftC_16u(src + 1, val, d1 + 2, FUNC_TEST_SIZE);
 
-	if (status != PRIMITIVES_SUCCESS)
-		return FALSE;
-
-	return TRUE;
+	return (status == PRIMITIVES_SUCCESS);
 }
 
 static BOOL test_ShiftWrapper_16s_func(void)
 {
-	pstatus_t status;
-	INT16 ALIGN(src[FUNC_TEST_SIZE + 3]);
-	INT16 ALIGN(d1[FUNC_TEST_SIZE + 3]);
-	UINT32 tmp;
-	INT32 val;
-	winpr_RAND((BYTE*)&tmp, sizeof(tmp));
-	winpr_RAND((BYTE*)src, sizeof(src));
-	val = tmp % 16;
+	pstatus_t status = 0;
+	INT16 src[FUNC_TEST_SIZE + 3] = WINPR_C_ARRAY_INIT;
+	INT16 d1[FUNC_TEST_SIZE + 3] = WINPR_C_ARRAY_INIT;
+	UINT32 tmp = 0;
+	if (winpr_RAND(&tmp, sizeof(tmp)) < 0)
+		return FALSE;
+	if (winpr_RAND(src, sizeof(src)) < 0)
+		return FALSE;
+	INT32 val = WINPR_ASSERTING_INT_CAST(int32_t, tmp % 16);
 
 	/* Negative tests */
 	status = generic->shiftC_16s(src + 1, 16, d1 + 1, FUNC_TEST_SIZE);
@@ -264,22 +308,20 @@ static BOOL test_ShiftWrapper_16s_func(void)
 
 	status = optimized->shiftC_16s(src + 1, -val, d1 + 2, FUNC_TEST_SIZE);
 
-	if (status != PRIMITIVES_SUCCESS)
-		return FALSE;
-
-	return TRUE;
+	return (status == PRIMITIVES_SUCCESS);
 }
 
 static BOOL test_ShiftWrapper_16u_func(void)
 {
-	pstatus_t status;
-	UINT16 ALIGN(src[FUNC_TEST_SIZE + 3]);
-	UINT16 ALIGN(d1[FUNC_TEST_SIZE + 3]);
-	UINT32 tmp;
-	INT32 val;
-	winpr_RAND((BYTE*)&tmp, sizeof(tmp));
-	winpr_RAND((BYTE*)src, sizeof(src));
-	val = tmp % 16;
+	pstatus_t status = 0;
+	UINT16 src[FUNC_TEST_SIZE + 3] = WINPR_C_ARRAY_INIT;
+	UINT16 d1[FUNC_TEST_SIZE + 3] = WINPR_C_ARRAY_INIT;
+	UINT32 tmp = 0;
+	if (winpr_RAND(&tmp, sizeof(tmp)) < 0)
+		return FALSE;
+	if (winpr_RAND(src, sizeof(src)) < 0)
+		return FALSE;
+	INT32 val = WINPR_ASSERTING_INT_CAST(int32_t, tmp % 16);
 
 	/* Negative */
 	status = generic->shiftC_16u(src + 1, 16, d1 + 1, FUNC_TEST_SIZE);
@@ -330,19 +372,19 @@ static BOOL test_ShiftWrapper_16u_func(void)
 
 	status = optimized->shiftC_16u(src + 1, -val, d1 + 2, FUNC_TEST_SIZE);
 
-	if (status != PRIMITIVES_SUCCESS)
-		return FALSE;
-
-	return TRUE;
+	return (status == PRIMITIVES_SUCCESS);
 }
 
 /* ------------------------------------------------------------------------- */
 static BOOL test_lShift_16s_speed(void)
 {
-	UINT32 val;
-	INT16 ALIGN(src[MAX_TEST_SIZE + 1]), ALIGN(dst[MAX_TEST_SIZE + 1]);
-	winpr_RAND((BYTE*)src, sizeof(src));
-	winpr_RAND((BYTE*)&val, sizeof(val));
+	UINT32 val = 0;
+	INT16 src[MAX_TEST_SIZE + 1] = WINPR_C_ARRAY_INIT;
+	INT16 dst[MAX_TEST_SIZE + 1] = WINPR_C_ARRAY_INIT;
+	if (winpr_RAND(src, sizeof(src)) < 0)
+		return FALSE;
+	if (winpr_RAND(&val, sizeof(val)))
+		return FALSE;
 
 	val = val % 16;
 	if (!speed_test("lShift_16s", "aligned", g_Iterations, (speed_test_fkt)generic->lShiftC_16s,
@@ -359,10 +401,13 @@ static BOOL test_lShift_16s_speed(void)
 /* ------------------------------------------------------------------------- */
 static BOOL test_lShift_16u_speed(void)
 {
-	UINT32 val;
-	UINT16 ALIGN(src[MAX_TEST_SIZE + 1]), ALIGN(dst[MAX_TEST_SIZE + 1]);
-	winpr_RAND((BYTE*)&val, sizeof(val));
-	winpr_RAND((BYTE*)src, sizeof(src));
+	UINT32 val = 0;
+	UINT16 src[MAX_TEST_SIZE + 1] = WINPR_C_ARRAY_INIT;
+	UINT16 dst[MAX_TEST_SIZE + 1] = WINPR_C_ARRAY_INIT;
+	if (winpr_RAND(&val, sizeof(val)) < 0)
+		return FALSE;
+	if (winpr_RAND(src, sizeof(src)) < 0)
+		return FALSE;
 
 	val = val % 16;
 	if (!speed_test("lShift_16u", "aligned", g_Iterations, (speed_test_fkt)generic->lShiftC_16u,
@@ -379,10 +424,13 @@ static BOOL test_lShift_16u_speed(void)
 /* ------------------------------------------------------------------------- */
 static BOOL test_rShift_16s_speed(void)
 {
-	UINT32 val;
-	INT16 ALIGN(src[MAX_TEST_SIZE + 1]), ALIGN(dst[MAX_TEST_SIZE + 1]);
-	winpr_RAND((BYTE*)src, sizeof(src));
-	winpr_RAND((BYTE*)&val, sizeof(val));
+	UINT32 val = 0;
+	INT16 src[MAX_TEST_SIZE + 1] = WINPR_C_ARRAY_INIT;
+	INT16 dst[MAX_TEST_SIZE + 1] = WINPR_C_ARRAY_INIT;
+	if (winpr_RAND(src, sizeof(src)) < 0)
+		return FALSE;
+	if (winpr_RAND(&val, sizeof(val)) < 0)
+		return FALSE;
 
 	val = val % 16;
 	if (!speed_test("rShift_16s", "aligned", g_Iterations, (speed_test_fkt)generic->rShiftC_16s,
@@ -399,10 +447,13 @@ static BOOL test_rShift_16s_speed(void)
 /* ------------------------------------------------------------------------- */
 static BOOL test_rShift_16u_speed(void)
 {
-	UINT32 val;
-	UINT16 ALIGN(src[MAX_TEST_SIZE + 1]), ALIGN(dst[MAX_TEST_SIZE + 1]);
-	winpr_RAND((BYTE*)&val, sizeof(val));
-	winpr_RAND((BYTE*)src, sizeof(src));
+	UINT32 val = 0;
+	UINT16 src[MAX_TEST_SIZE + 1] = WINPR_C_ARRAY_INIT;
+	UINT16 dst[MAX_TEST_SIZE + 1] = WINPR_C_ARRAY_INIT;
+	if (winpr_RAND(&val, sizeof(val)) < 0)
+		return FALSE;
+	if (winpr_RAND(src, sizeof(src)) < 0)
+		return FALSE;
 
 	val = val % 16;
 	if (!speed_test("rShift_16u", "aligned", g_Iterations, (speed_test_fkt)generic->rShiftC_16u,
@@ -430,6 +481,9 @@ int TestPrimitivesShift(int argc, char* argv[])
 		if (!test_lShift_16s_speed())
 			return 1;
 	}
+
+	if (!test_lShift_16s_inplace_func())
+		return 1;
 
 	if (!test_lShift_16u_func())
 		return 1;

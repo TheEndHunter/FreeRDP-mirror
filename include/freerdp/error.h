@@ -62,6 +62,11 @@ extern "C"
 #define ERRINFO_CLOSE_STACK_ON_DRIVER_IFACE_FAILURE 0x00000012
 #define ERRINFO_SERVER_WINLOGON_CRASH 0x00000017
 #define ERRINFO_SERVER_CSRSS_CRASH 0x00000018
+#define ERRINFO_SERVER_SHUTDOWN 0x00000019
+#define ERRINFO_SERVER_REBOOT 0x0000001A
+/* Not in [MS-RDPBCGR]: what an Azure Virtual Desktop / Windows 365 session host sends when its
+ * idle session limit ends the session, in place of ERRINFO_IDLE_TIMEOUT. */
+#define ERRINFO_IDLE_SESSION_LIMIT 0x0000001C
 
 /* Protocol-independent licensing codes */
 #define ERRINFO_LICENSE_INTERNAL 0x00000100
@@ -173,36 +178,14 @@ extern "C"
 #define ERRINFO_SUCCESS 0x00000000
 #define ERRINFO_NONE 0xFFFFFFFF
 
+	WINPR_ATTR_NODISCARD
 	FREERDP_API const char* freerdp_get_error_info_string(UINT32 code);
+
+	WINPR_ATTR_NODISCARD
 	FREERDP_API const char* freerdp_get_error_info_name(UINT32 code);
+
+	WINPR_ATTR_NODISCARD
 	FREERDP_API const char* freerdp_get_error_info_category(UINT32 code);
-
-#if !defined(DEFINE_NO_DEPRECATED)
-	/**
-	 * DEPRECATED!
-	 * This static variable holds an error code if the return value from connect is FALSE.
-	 * This variable is always set to 0 in the beginning of the connect sequence.
-	 * The returned code can be used to inform the user of the detailed connect error.
-	 * The value can hold one of the defined error codes below OR an error according to errno
-	 */
-
-	FREERDP_API WINPR_DEPRECATED(extern int connectErrorCode);
-
-#define ERRORSTART 10000
-#define PREECONNECTERROR ERRORSTART + 1
-#define UNDEFINEDCONNECTERROR ERRORSTART + 2
-#define POSTCONNECTERROR ERRORSTART + 3
-#define DNSERROR ERRORSTART + 4        /* general DNS ERROR */
-#define DNSNAMENOTFOUND ERRORSTART + 5 /* EAI_NONAME */
-#define CONNECTERROR                                                            \
-	ERRORSTART + 6 /* a connect error if errno is not define during tcp connect \
-	                */
-#define MCSCONNECTINITIALERROR ERRORSTART + 7
-#define TLSCONNECTERROR ERRORSTART + 8
-#define AUTHENTICATIONERROR ERRORSTART + 9
-#define INSUFFICIENTPRIVILEGESERROR ERRORSTART + 10
-#define CANCELEDBYUSER ERRORSTART + 11
-#endif
 
 	/**
 	 * FreeRDP Context Error Codes
@@ -226,8 +209,13 @@ extern "C"
 #define ERRBASE_SUCCESS ERRINFO_SUCCESS
 #define ERRBASE_NONE ERRINFO_NONE
 
+	WINPR_ATTR_NODISCARD
 	FREERDP_API const char* freerdp_get_error_base_string(UINT32 code);
+
+	WINPR_ATTR_NODISCARD
 	FREERDP_API const char* freerdp_get_error_base_name(UINT32 code);
+
+	WINPR_ATTR_NODISCARD
 	FREERDP_API const char* freerdp_get_error_base_category(UINT32 code);
 
 #define FREERDP_ERROR_SUCCESS ERRINFO_SUCCESS
@@ -265,6 +253,9 @@ extern "C"
 #define FREERDP_ERROR_SERVER_WINLOGON_CRASH \
 	MAKE_FREERDP_ERROR(ERRINFO, ERRINFO_SERVER_WINLOGON_CRASH)
 #define FREERDP_ERROR_SERVER_CSRSS_CRASH MAKE_FREERDP_ERROR(ERRINFO, ERRINFO_SERVER_CSRSS_CRASH)
+#define FREERDP_ERROR_SERVER_SHUTDOWN MAKE_FREERDP_ERROR(ERRINFO, ERRINFO_SERVER_SHUTDOWN)
+#define FREERDP_ERROR_SERVER_REBOOT MAKE_FREERDP_ERROR(ERRINFO, ERRINFO_SERVER_REBOOT)
+#define FREERDP_ERROR_IDLE_SESSION_LIMIT MAKE_FREERDP_ERROR(ERRINFO, ERRINFO_IDLE_SESSION_LIMIT)
 
 /* Connection Error Codes */
 #define ERRCONNECT_PRE_CONNECT_FAILED 0x00000001
@@ -296,12 +287,22 @@ extern "C"
 #define ERRCONNECT_ACCOUNT_EXPIRED 0x00000019
 #define ERRCONNECT_LOGON_TYPE_NOT_GRANTED 0x0000001A
 #define ERRCONNECT_NO_OR_MISSING_CREDENTIALS 0x0000001B
+#define ERRCONNECT_ACTIVATION_TIMEOUT 0x0000001C
+#define ERRCONNECT_TARGET_BOOTING 0x0000001D
+#define ERRCONNECT_HYBRID_REQUIRED_BY_SERVER 0x0000001E /**< @since version 3.31.0 */
+/* e.g. RestrictReceivingNTLMTraffic */
+#define ERRCONNECT_NTLM_BLOCKED 0x0000001F /**< @since version 3.33.0 */
 
 #define ERRCONNECT_SUCCESS ERRINFO_SUCCESS
 #define ERRCONNECT_NONE ERRINFO_NONE
 
+	WINPR_ATTR_NODISCARD
 	FREERDP_API const char* freerdp_get_error_connect_string(UINT32 code);
+
+	WINPR_ATTR_NODISCARD
 	FREERDP_API const char* freerdp_get_error_connect_name(UINT32 code);
+
+	WINPR_ATTR_NODISCARD
 	FREERDP_API const char* freerdp_get_error_connect_category(UINT32 code);
 
 #define FREERDP_ERROR_CONNECT_CLASS (FREERDP_ERROR_BASE + 2)
@@ -375,6 +376,15 @@ extern "C"
 
 #define FREERDP_ERROR_CONNECT_NO_OR_MISSING_CREDENTIALS \
 	MAKE_FREERDP_ERROR(CONNECT, ERRCONNECT_NO_OR_MISSING_CREDENTIALS)
+
+#define FREERDP_ERROR_CONNECT_ACTIVATION_TIMEOUT \
+	MAKE_FREERDP_ERROR(CONNECT, ERRCONNECT_ACTIVATION_TIMEOUT)
+#define FREERDP_ERROR_CONNECT_TARGET_BOOTING MAKE_FREERDP_ERROR(CONNECT, ERRCONNECT_TARGET_BOOTING)
+#define FREERDP_ERROR_CONNECT_HYBRID_REQUIRED_BY_SERVER                                          \
+	MAKE_FREERDP_ERROR(CONNECT, ERRCONNECT_HYBRID_REQUIRED_BY_SERVER) /**< @since version 3.31.0 \
+	                                                                   */
+#define FREERDP_ERROR_CONNECT_NTLM_BLOCKED \
+	MAKE_FREERDP_ERROR(CONNECT, ERRCONNECT_NTLM_BLOCKED) /**< @since version 3.33.0 */
 
 #ifdef __cplusplus
 }

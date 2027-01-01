@@ -17,60 +17,66 @@
  * limitations under the License.
  */
 
-#ifdef HAVE_CONFIG_H
-#include "config.h"
-#endif
+#include <freerdp/config.h>
 
 #include <freerdp/types.h>
 #include <freerdp/primitives.h>
 
 #include "prim_internal.h"
+#include "prim_YCoCg.h"
+
+/* helper function to convert raw 8 bit values to signed 16bit values.
+ */
+static INT16 convert(UINT8 raw, int shift)
+{
+	const int cll = shift - 1; /* -1 builds in the /2's */
+	return (INT16)((INT8)(raw << cll));
+}
 
 /* ------------------------------------------------------------------------- */
-static pstatus_t general_YCoCgToRGB_8u_AC4R(const BYTE* pSrc, INT32 srcStep, BYTE* pDst,
-                                            UINT32 DstFormat, INT32 dstStep, UINT32 width,
-                                            UINT32 height, UINT8 shift, BOOL withAlpha)
+static pstatus_t general_YCoCgToRGB_8u_AC4R(const BYTE* WINPR_RESTRICT pSrc, INT32 srcStep,
+                                            BYTE* WINPR_RESTRICT pDst, UINT32 DstFormat,
+                                            INT32 dstStep, UINT32 width, UINT32 height, UINT8 shift,
+                                            BOOL withAlpha)
 {
-	BYTE A;
-	UINT32 x, y;
-	BYTE* dptr = pDst;
-	const BYTE* sptr = pSrc;
-	INT16 Cg, Co, Y, T, R, G, B;
-	const DWORD formatSize = GetBytesPerPixel(DstFormat);
+	const DWORD formatSize = FreeRDPGetBytesPerPixel(DstFormat);
 	fkt_writePixel writePixel = getPixelWriteFunction(DstFormat, TRUE);
-	int cll = shift - 1; /* -1 builds in the /2's */
-	UINT32 srcPad = srcStep - (width * 4);
-	UINT32 dstPad = dstStep - (width * formatSize);
 
-	for (y = 0; y < height; y++)
+	for (size_t y = 0; y < height; y++)
 	{
-		for (x = 0; x < width; x++)
+		const BYTE* sptr = &pSrc[y * WINPR_ASSERTING_INT_CAST(uint32_t, srcStep)];
+		BYTE* dptr = &pDst[y * WINPR_ASSERTING_INT_CAST(uint32_t, dstStep)];
+		for (size_t x = 0; x < width; x++)
 		{
 			/* Note: shifts must be done before sign-conversion. */
-			Cg = (INT16)((INT8)((*sptr++) << cll));
-			Co = (INT16)((INT8)((*sptr++) << cll));
-			Y = (INT16)(*sptr++); /* UINT8->INT16 */
-			A = *sptr++;
+			const INT16 Cg = convert(*sptr++, shift);
+			const INT16 Co = convert(*sptr++, shift);
+			const INT16 Y = *sptr++; /* UINT8->INT16 */
+			const INT16 T = (INT16)(Y - Cg);
+			const INT16 B = (INT16)(T + Co);
+			const INT16 G = (INT16)(Y + Cg);
+			const INT16 R = (INT16)(T - Co);
+			BYTE A = *sptr++;
 
 			if (!withAlpha)
 				A = 0xFFU;
 
-			T = Y - Cg;
-			B = T + Co;
-			G = Y + Cg;
-			R = T - Co;
 			dptr = writePixel(dptr, formatSize, DstFormat, CLIP(R), CLIP(G), CLIP(B), A);
 		}
-
-		sptr += srcPad;
-		dptr += dstPad;
 	}
 
 	return PRIMITIVES_SUCCESS;
 }
 
 /* ------------------------------------------------------------------------- */
-void primitives_init_YCoCg(primitives_t* prims)
+void primitives_init_YCoCg(primitives_t* WINPR_RESTRICT prims)
 {
 	prims->YCoCgToRGB_8u_AC4R = general_YCoCgToRGB_8u_AC4R;
+}
+
+void primitives_init_YCoCg_opt(primitives_t* WINPR_RESTRICT prims)
+{
+	primitives_init_YCoCg(prims);
+	primitives_init_YCoCg_ssse3(prims);
+	primitives_init_YCoCg_neon(prims);
 }

@@ -3,6 +3,8 @@
  * Microsoft Locales
  *
  * Copyright 2009-2012 Marc-Andre Moreau <marcandre.moreau@gmail.com>
+ * Copyright 2021 Thincast Technologies GmbH
+ * Copyright 2021 Martin Fleisz <martin.fleisz@thincast.com>
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,8 +19,11 @@
  * limitations under the License.
  */
 
-#ifdef HAVE_CONFIG_H
-#include "config.h"
+#include <freerdp/config.h>
+
+#if defined(__APPLE__)
+#include <CoreFoundation/CFString.h>
+#include <CoreFoundation/CFLocale.h>
 #endif
 
 #include <stdio.h>
@@ -26,19 +31,12 @@
 #include <string.h>
 
 #include <winpr/crt.h>
+#include <winpr/assert.h>
 #include <winpr/environment.h>
 
 #include "liblocale.h"
 
 #include <freerdp/locale/locale.h>
-
-struct _SYSTEM_LOCALE
-{
-	char language[4]; /* Two or three letter language code */
-	char country[10]; /* Two or three letter country code (Sometimes with Cyrl_ prefix) */
-	DWORD code;       /* 32-bit unsigned integer corresponding to the locale */
-};
-typedef struct _SYSTEM_LOCALE SYSTEM_LOCALE;
 
 /*
  * Refer to MSDN article "Locale Identifier Constants and Strings":
@@ -95,7 +93,7 @@ static const SYSTEM_LOCALE SYSTEM_LOCALE_TABLE[] = {
 	{ "en", "AU", ENGLISH_AUSTRALIAN },          /* English (Australia) */
 	{ "en", "BZ", ENGLISH_BELIZE },              /* English (Belize) */
 	{ "en", "CA", ENGLISH_CANADIAN },            /* English (Canada) */
-	{ "en", "CB", ENGLISH_CARIBBEAN },           /* English (Carribean) */
+	{ "en", "CB", ENGLISH_CARIBBEAN },           /* English (Caribbean) */
 	{ "en", "IN", ENGLISH_INDIA },               /* Windows Vista and later: English (India) */
 	{ "en", "IE", ENGLISH_IRELAND },             /* English (Ireland) */
 	{ "en", "JM", ENGLISH_JAMAICA },             /* English (Jamaica) */
@@ -262,12 +260,11 @@ static const SYSTEM_LOCALE SYSTEM_LOCALE_TABLE[] = {
 	{ "zu", "ZA", ZULU }        /* Windows XP SP2 and later: Zulu/isiZulu (South Africa) */
 };
 
-struct _LOCALE_NAME
+typedef struct
 {
 	DWORD localeId;
 	const char* name;
-};
-typedef struct _LOCALE_NAME LOCALE_NAME;
+} LOCALE_NAME;
 
 static const LOCALE_NAME LOCALE_NAME_TABLE[] = {
 	{ AFRIKAANS, "AFRIKAANS" },
@@ -471,12 +468,11 @@ static const LOCALE_NAME LOCALE_NAME_TABLE[] = {
 	{ ZULU, "ZULU" }
 };
 
-struct _LOCALE_KEYBOARD_LAYOUTS
+typedef struct
 {
 	DWORD locale;             /* Locale ID */
 	DWORD keyboardLayouts[5]; /* array of associated keyboard layouts */
-};
-typedef struct _LOCALE_KEYBOARD_LAYOUTS LOCALE_KEYBOARD_LAYOUTS;
+} LOCALE_KEYBOARD_LAYOUTS;
 
 /* TODO: Use KBD_* defines instead of hardcoded values */
 
@@ -642,77 +638,118 @@ static const LOCALE_KEYBOARD_LAYOUTS LOCALE_KEYBOARD_LAYOUTS_TABLE[] = {
 	{ XHOSA, { 0x00000409, 0x00000409, 0x0, 0x0, 0x0 } },
 };
 
-static BOOL freerdp_get_system_language_and_country_codes(char* language, char* country)
+static BOOL freerdp_get_system_language_and_country_codes(char* language, size_t languageLen,
+                                                          char* country, size_t countryLen)
 {
-	int dot;
-	DWORD nSize;
-	int underscore;
-	char* env_lang = NULL;
-	LPCSTR lang = "LANG";
-	/* LANG = <language>_<country>.<encoding> */
-	nSize = GetEnvironmentVariableA(lang, NULL, 0);
+	WINPR_ASSERT(language);
+	WINPR_ASSERT(languageLen > 0);
+	WINPR_ASSERT(country);
+	WINPR_ASSERT(countryLen);
 
-	if (!nSize)
-		return FALSE; /* LANG environment variable was not set */
-
-	env_lang = (char*)malloc(nSize);
-
-	if (!env_lang)
-		return FALSE;
-
-	if (GetEnvironmentVariableA(lang, env_lang, nSize) !=
-	    nSize - 1) /* Get locale from environment variable LANG */
+#if defined(__APPLE__)
 	{
+		CFStringRef langRef, countryRef;
+		CFLocaleRef localeRef = CFLocaleCopyCurrent();
+		if (!localeRef)
+			return FALSE;
+
+		langRef = (CFStringRef)CFLocaleGetValue(localeRef, kCFLocaleLanguageCode);
+		countryRef = (CFStringRef)CFLocaleGetValue(localeRef, kCFLocaleCountryCode);
+		if (!langRef || !countryRef)
+		{
+			CFRelease(localeRef);
+			return FALSE;
+		}
+
+		if (!CFStringGetCString(langRef, language, WINPR_ASSERTING_INT_CAST(CFIndex, languageLen),
+		                        kCFStringEncodingUTF8) ||
+		    !CFStringGetCString(countryRef, country, WINPR_ASSERTING_INT_CAST(CFIndex, countryLen),
+		                        kCFStringEncodingUTF8))
+		{
+			CFRelease(localeRef);
+			return FALSE;
+		}
+
+		CFRelease(localeRef);
+		return TRUE;
+	}
+#else
+	{
+		size_t dot = 0;
+		DWORD nSize = 0;
+		size_t underscore = 0;
+		char* env_lang = nullptr;
+		LPCSTR lang = "LANG";
+		/* LANG = <language>_<country>.<encoding> */
+		nSize = GetEnvironmentVariableA(lang, nullptr, 0);
+
+		if (!nSize)
+			return FALSE; /* LANG environment variable was not set */
+
+		env_lang = (char*)malloc(nSize);
+
+		if (!env_lang)
+			return FALSE;
+
+		if (GetEnvironmentVariableA(lang, env_lang, nSize) !=
+		    nSize - 1) /* Get locale from environment variable LANG */
+		{
+			free(env_lang);
+			return FALSE;
+		}
+
+		underscore = strcspn(env_lang, "_");
+
+		if (underscore > 3)
+		{
+			free(env_lang);
+			return FALSE; /* The language name should not be more than 3 letters long */
+		}
+		else
+		{
+			/* Get language code */
+			size_t len = MIN(languageLen - 1u, underscore);
+			strncpy(language, env_lang, len);
+			language[len] = '\0';
+		}
+
+		dot = strcspn(env_lang, ".");
+
+		/* Get country code */
+		if (dot > underscore)
+		{
+			size_t len = MIN(countryLen - 1, dot - underscore - 1);
+			strncpy(country, &env_lang[underscore + 1], len);
+			country[len] = '\0';
+		}
+		else
+		{
+			free(env_lang);
+			return FALSE; /* Invalid locale */
+		}
+
 		free(env_lang);
-		return FALSE;
+		return TRUE;
 	}
-
-	underscore = strcspn(env_lang, "_");
-
-	if (underscore > 3)
-	{
-		free(env_lang);
-		return FALSE; /* The language name should not be more than 3 letters long */
-	}
-	else
-	{
-		/* Get language code */
-		strncpy(language, env_lang, underscore);
-		language[underscore] = '\0';
-	}
-
-	dot = strcspn(env_lang, ".");
-
-	/* Get country code */
-	if (dot > underscore)
-	{
-		strncpy(country, &env_lang[underscore + 1], dot - underscore - 1);
-		country[dot - underscore - 1] = '\0';
-	}
-	else
-	{
-		free(env_lang);
-		return FALSE; /* Invalid locale */
-	}
-
-	free(env_lang);
-	return TRUE;
+#endif
 }
 
-static SYSTEM_LOCALE* freerdp_detect_system_locale(void)
+static const SYSTEM_LOCALE* freerdp_detect_system_locale(void)
 {
-	size_t i;
-	char language[4];
-	char country[10];
-	SYSTEM_LOCALE* locale = NULL;
-	freerdp_get_system_language_and_country_codes(language, country);
+	char language[LOCALE_LANGUAGE_LEN] = WINPR_C_ARRAY_INIT;
+	char country[LOCALE_COUNTRY_LEN] = WINPR_C_ARRAY_INIT;
+	const SYSTEM_LOCALE* locale = nullptr;
 
-	for (i = 0; i < ARRAYSIZE(SYSTEM_LOCALE_TABLE); i++)
+	freerdp_get_system_language_and_country_codes(language, ARRAYSIZE(language), country,
+	                                              ARRAYSIZE(country));
+
+	for (size_t i = 0; i < ARRAYSIZE(SYSTEM_LOCALE_TABLE); i++)
 	{
-		if ((strcmp(language, SYSTEM_LOCALE_TABLE[i].language) == 0) &&
-		    (strcmp(country, SYSTEM_LOCALE_TABLE[i].country) == 0))
+		const SYSTEM_LOCALE* current = &SYSTEM_LOCALE_TABLE[i];
+
+		if ((strcmp(language, current->language) == 0) && (strcmp(country, current->country) == 0))
 		{
-			locale = (SYSTEM_LOCALE*)&SYSTEM_LOCALE_TABLE[i];
+			locale = current;
 			break;
 		}
 	}
@@ -722,87 +759,138 @@ static SYSTEM_LOCALE* freerdp_detect_system_locale(void)
 
 DWORD freerdp_get_system_locale_id(void)
 {
-	SYSTEM_LOCALE* locale;
+	const SYSTEM_LOCALE* locale = nullptr;
 	locale = freerdp_detect_system_locale();
 
-	if (locale != NULL)
+	if (locale != nullptr)
 		return locale->code;
 
 	return 0;
 }
 
+static const SYSTEM_LOCALE* get_locale_from_str(const char* name)
+{
+	for (size_t i = 0; i < ARRAYSIZE(SYSTEM_LOCALE_TABLE); i++)
+	{
+		char buffer[LOCALE_LANGUAGE_LEN + LOCALE_COUNTRY_LEN + 2] = WINPR_C_ARRAY_INIT;
+		const SYSTEM_LOCALE* current = &SYSTEM_LOCALE_TABLE[i];
+
+		(void)_snprintf(buffer, sizeof(buffer), "%s_%s", current->language, current->country);
+		/* full match, e.g. en_US */
+		if ((strcmp(name, buffer) == 0))
+			return current;
+		/* simple language only match e.g. 'en' */
+		else if ((strcmp(name, current->language) == 0))
+			return current;
+	}
+	return nullptr;
+}
+
+static INT64 get_layout_from_locale(const SYSTEM_LOCALE* locale)
+{
+	for (size_t i = 0; i < ARRAYSIZE(LOCALE_KEYBOARD_LAYOUTS_TABLE); i++)
+	{
+		const LOCALE_KEYBOARD_LAYOUTS* current = &LOCALE_KEYBOARD_LAYOUTS_TABLE[i];
+		WINPR_ASSERT(current);
+
+		if (current->locale == locale->code)
+		{
+			/* Locale found in list of default keyboard layouts */
+			for (size_t j = 0; j < ARRAYSIZE(current->keyboardLayouts); j++)
+			{
+				if (current->keyboardLayouts[j] == ENGLISH_UNITED_STATES)
+				{
+					continue; /* Skip, try to get a more localized keyboard layout */
+				}
+				else if (current->keyboardLayouts[j] == 0)
+				{
+					/*
+					 * If we skip the ENGLISH_UNITED_STATES keyboard layout but there are no
+					 * other possible keyboard layout for the locale, we end up here with k > 1
+					 */
+
+					if (j >= 1)
+						return ENGLISH_UNITED_STATES;
+
+					/* No more keyboard layouts */
+					break;
+				}
+				else
+					return current->keyboardLayouts[j];
+			}
+		}
+	}
+	return -1;
+}
+
 const char* freerdp_get_system_locale_name_from_id(DWORD localeId)
 {
-	size_t index;
-
-	for (index = 0; index < ARRAYSIZE(LOCALE_NAME_TABLE); index++)
+	for (size_t index = 0; index < ARRAYSIZE(LOCALE_NAME_TABLE); index++)
 	{
-		if (localeId == LOCALE_NAME_TABLE[index].localeId)
-			return LOCALE_NAME_TABLE[index].name;
+		const LOCALE_NAME* current = &LOCALE_NAME_TABLE[index];
+
+		if (localeId == current->localeId)
+			return current->name;
 	}
 
-	return NULL;
+	return nullptr;
+}
+
+INT64 freerdp_get_locale_id_from_string(const char* locale)
+{
+	const SYSTEM_LOCALE* loc = get_locale_from_str(locale);
+	if (!loc)
+		return -1;
+	return loc->code;
 }
 
 int freerdp_detect_keyboard_layout_from_system_locale(DWORD* keyboardLayoutId)
 {
-	size_t i, j;
-	char language[4];
-	char country[10];
-	SYSTEM_LOCALE* locale;
-	freerdp_get_system_language_and_country_codes(language, country);
+	char language[LOCALE_LANGUAGE_LEN] = WINPR_C_ARRAY_INIT;
+	char country[LOCALE_COUNTRY_LEN] = WINPR_C_ARRAY_INIT;
 
-	if ((strcmp(language, "C") == 0) || (strcmp(language, "POSIX") == 0))
-	{
-		*keyboardLayoutId = ENGLISH_UNITED_STATES; /* U.S. Keyboard Layout */
-		return 0;
-	}
+	freerdp_get_system_language_and_country_codes(language, ARRAYSIZE(language), country,
+	                                              ARRAYSIZE(country));
 
-	locale = freerdp_detect_system_locale();
+	char locale[LOCALE_COUNTRY_LEN + LOCALE_LANGUAGE_LEN + 2] = WINPR_C_ARRAY_INIT;
+	(void)_snprintf(locale, sizeof(locale), "%s_%s", language, country);
+	const int64_t id = freerdp_detect_keyboard_layout_from_locale(locale);
+	if (id < 0)
+		return -1;
+	*keyboardLayoutId = WINPR_ASSERTING_INT_CAST(uint32_t, id);
+	return 0;
+}
+
+int64_t freerdp_detect_keyboard_layout_from_locale(const char* localestr)
+{
+	WINPR_ASSERT(localestr);
+
+	if ((strcmp(localestr, "C") == 0) || (strcmp(localestr, "POSIX") == 0))
+		return ENGLISH_UNITED_STATES; /* U.S. Keyboard Layout */
+
+	const SYSTEM_LOCALE* locale = get_locale_from_str(localestr);
 
 	if (!locale)
 		return -1;
 
 	DEBUG_KBD("Found locale : %s_%s", locale->language, locale->country);
+	return get_layout_from_locale(locale);
+}
 
-	for (i = 0; i < ARRAYSIZE(LOCALE_KEYBOARD_LAYOUTS_TABLE); i++)
+const SYSTEM_LOCALE* freerdp_get_system_locale_list(size_t* count)
+{
+	WINPR_ASSERT(count);
+	*count = ARRAYSIZE(SYSTEM_LOCALE_TABLE);
+	return SYSTEM_LOCALE_TABLE;
+}
+
+DWORD freerdp_get_keyboard_default_layout_for_locale(DWORD locale)
+{
+	for (size_t x = 0; x < ARRAYSIZE(LOCALE_KEYBOARD_LAYOUTS_TABLE); x++)
 	{
-		if (LOCALE_KEYBOARD_LAYOUTS_TABLE[i].locale == locale->code)
-		{
-			/* Locale found in list of default keyboard layouts */
-			for (j = 0; j < 5; j++)
-			{
-				if (LOCALE_KEYBOARD_LAYOUTS_TABLE[i].keyboardLayouts[j] == ENGLISH_UNITED_STATES)
-				{
-					continue; /* Skip, try to get a more localized keyboard layout */
-				}
-				else if (LOCALE_KEYBOARD_LAYOUTS_TABLE[i].keyboardLayouts[j] == 0)
-				{
-					break; /* No more keyboard layouts */
-				}
-				else
-				{
-					*keyboardLayoutId = LOCALE_KEYBOARD_LAYOUTS_TABLE[i].keyboardLayouts[j];
-					return 0;
-				}
-			}
-
-			/*
-			 * If we skip the ENGLISH_UNITED_STATES keyboard layout but there are no
-			 * other possible keyboard layout for the locale, we end up here with k > 1
-			 */
-
-			if (j >= 1)
-			{
-				*keyboardLayoutId = ENGLISH_UNITED_STATES;
-				return 0;
-			}
-			else
-			{
-				return -1;
-			}
-		}
+		const LOCALE_KEYBOARD_LAYOUTS* cur = &LOCALE_KEYBOARD_LAYOUTS_TABLE[x];
+		if (cur->locale == locale)
+			return cur->keyboardLayouts[0];
 	}
-
-	return -1; /* Could not detect the current keyboard layout from locale */
+	return 0;
 }

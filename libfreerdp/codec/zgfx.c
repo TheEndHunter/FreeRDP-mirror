@@ -19,10 +19,10 @@
  * limitations under the License.
  */
 
-#ifdef HAVE_CONFIG_H
-#include "config.h"
-#endif
+#include <freerdp/config.h>
 
+#include <winpr/assert.h>
+#include <winpr/cast.h>
 #include <winpr/crt.h>
 #include <winpr/print.h>
 #include <winpr/bitstream.h>
@@ -42,17 +42,16 @@
  * Minimum match length: 3 bytes
  */
 
-struct _ZGFX_TOKEN
+typedef struct
 {
 	UINT32 prefixLength;
 	UINT32 prefixCode;
 	UINT32 valueBits;
 	UINT32 tokenType;
 	UINT32 valueBase;
-};
-typedef struct _ZGFX_TOKEN ZGFX_TOKEN;
+} ZGFX_TOKEN;
 
-struct _ZGFX_CONTEXT
+struct S_ZGFX_CONTEXT
 {
 	BOOL Compressor;
 
@@ -70,6 +69,13 @@ struct _ZGFX_CONTEXT
 	BYTE HistoryBuffer[2500000];
 	UINT32 HistoryIndex;
 	UINT32 HistoryBufferSize;
+	UINT32 HistoryFilled;
+	UINT64 HistoryPosition;
+
+	UINT64* MatchTable;
+	UINT8* MatchTableCursor;
+	UINT8 LiteralTokenLength[256];
+	UINT16 LiteralTokenCode[256];
 };
 
 static const ZGFX_TOKEN ZGFX_TOKEN_TABLE[] = {
@@ -114,37 +120,49 @@ static const ZGFX_TOKEN ZGFX_TOKEN_TABLE[] = {
 	{ 9, 380, 22, 1, 4511392 },  // 101111100
 	{ 9, 381, 23, 1, 8705696 },  // 101111101
 	{ 9, 382, 24, 1, 17094304 }, // 101111110
-	{ 0 }
+	WINPR_C_ARRAY_INIT
 };
 
-static INLINE BOOL zgfx_GetBits(ZGFX_CONTEXT* _zgfx, UINT32 _nbits)
+static inline BOOL zgfx_GetBits(ZGFX_CONTEXT* WINPR_RESTRICT zgfx, UINT32 nbits)
 {
-	if (!_zgfx)
+	if (!zgfx)
 		return FALSE;
 
-	while (_zgfx->cBitsCurrent < _nbits)
+	while (zgfx->cBitsCurrent < nbits)
 	{
-		_zgfx->BitsCurrent <<= 8;
+		zgfx->BitsCurrent <<= 8;
 
-		if (_zgfx->pbInputCurrent < _zgfx->pbInputEnd)
-			_zgfx->BitsCurrent += *(_zgfx->pbInputCurrent)++;
+		if (zgfx->pbInputCurrent < zgfx->pbInputEnd)
+			zgfx->BitsCurrent += *(zgfx->pbInputCurrent)++;
 
-		_zgfx->cBitsCurrent += 8;
+		zgfx->cBitsCurrent += 8;
 	}
 
-	_zgfx->cBitsRemaining -= _nbits;
-	_zgfx->cBitsCurrent -= _nbits;
-	_zgfx->bits = _zgfx->BitsCurrent >> _zgfx->cBitsCurrent;
-	_zgfx->BitsCurrent &= ((1 << _zgfx->cBitsCurrent) - 1);
+	zgfx->cBitsRemaining -= nbits;
+	zgfx->cBitsCurrent -= nbits;
+	zgfx->bits = zgfx->BitsCurrent >> zgfx->cBitsCurrent;
+	zgfx->BitsCurrent &= ((1u << zgfx->cBitsCurrent) - 1);
 	return TRUE;
 }
 
-static void zgfx_history_buffer_ring_write(ZGFX_CONTEXT* zgfx, const BYTE* src, size_t count)
+static inline void zgfx_history_buffer_filled(ZGFX_CONTEXT* WINPR_RESTRICT zgfx, size_t count)
 {
-	UINT32 front;
+	if (count >= zgfx->HistoryBufferSize - zgfx->HistoryFilled)
+		zgfx->HistoryFilled = zgfx->HistoryBufferSize;
+	else
+		zgfx->HistoryFilled += (UINT32)count;
+}
+
+static inline void zgfx_history_buffer_ring_write(ZGFX_CONTEXT* WINPR_RESTRICT zgfx,
+                                                  const BYTE* WINPR_RESTRICT src, size_t count)
+{
+	const size_t totalCount = count;
 
 	if (count <= 0)
 		return;
+
+	zgfx_history_buffer_filled(zgfx, count);
+	zgfx->HistoryPosition += totalCount;
 
 	if (count > zgfx->HistoryBufferSize)
 	{
@@ -158,25 +176,27 @@ static void zgfx_history_buffer_ring_write(ZGFX_CONTEXT* zgfx, const BYTE* src, 
 	{
 		CopyMemory(&(zgfx->HistoryBuffer[zgfx->HistoryIndex]), src, count);
 
-		if ((zgfx->HistoryIndex += count) == zgfx->HistoryBufferSize)
+		zgfx->HistoryIndex += WINPR_ASSERTING_INT_CAST(uint32_t, count);
+		if (zgfx->HistoryIndex == zgfx->HistoryBufferSize)
 			zgfx->HistoryIndex = 0;
 	}
 	else
 	{
-		front = zgfx->HistoryBufferSize - zgfx->HistoryIndex;
+		const UINT32 front = zgfx->HistoryBufferSize - zgfx->HistoryIndex;
 		CopyMemory(&(zgfx->HistoryBuffer[zgfx->HistoryIndex]), src, front);
 		CopyMemory(zgfx->HistoryBuffer, &src[front], count - front);
-		zgfx->HistoryIndex = count - front;
+		zgfx->HistoryIndex = (UINT32)(count - front);
 	}
 }
 
-static void zgfx_history_buffer_ring_read(ZGFX_CONTEXT* zgfx, int offset, BYTE* dst, UINT32 count)
+static inline void zgfx_history_buffer_ring_read(ZGFX_CONTEXT* WINPR_RESTRICT zgfx, int offset,
+                                                 BYTE* WINPR_RESTRICT dst, UINT32 count)
 {
-	UINT32 front;
-	UINT32 index;
-	INT32 bytes;
-	UINT32 valid;
-	INT32 bytesLeft;
+	UINT32 front = 0;
+	UINT32 index = 0;
+	INT32 bytes = 0;
+	UINT32 valid = 0;
+	INT32 bytesLeft = 0;
 	BYTE* dptr = dst;
 	BYTE* origDst = dst;
 
@@ -184,65 +204,71 @@ static void zgfx_history_buffer_ring_read(ZGFX_CONTEXT* zgfx, int offset, BYTE* 
 		return;
 
 	bytesLeft = (INT32)count;
-	index = (zgfx->HistoryIndex + zgfx->HistoryBufferSize - offset) % zgfx->HistoryBufferSize;
+	index = (zgfx->HistoryIndex + zgfx->HistoryBufferSize -
+	         WINPR_ASSERTING_INT_CAST(uint32_t, offset)) %
+	        zgfx->HistoryBufferSize;
 	bytes = MIN(bytesLeft, offset);
 
-	if ((index + bytes) <= zgfx->HistoryBufferSize)
+	if ((index + WINPR_ASSERTING_INT_CAST(uint32_t, bytes)) <= zgfx->HistoryBufferSize)
 	{
-		CopyMemory(dptr, &(zgfx->HistoryBuffer[index]), bytes);
+		CopyMemory(dptr, &(zgfx->HistoryBuffer[index]), WINPR_ASSERTING_INT_CAST(size_t, bytes));
 	}
 	else
 	{
 		front = zgfx->HistoryBufferSize - index;
 		CopyMemory(dptr, &(zgfx->HistoryBuffer[index]), front);
-		CopyMemory(&dptr[front], zgfx->HistoryBuffer, bytes - front);
+		CopyMemory(&dptr[front], zgfx->HistoryBuffer,
+		           WINPR_ASSERTING_INT_CAST(uint32_t, bytes) - front);
 	}
 
 	if ((bytesLeft -= bytes) == 0)
 		return;
 
 	dptr += bytes;
-	valid = bytes;
+	valid = WINPR_ASSERTING_INT_CAST(uint32_t, bytes);
 
 	do
 	{
-		bytes = valid;
+		bytes = WINPR_ASSERTING_INT_CAST(int32_t, valid);
 
 		if (bytes > bytesLeft)
 			bytes = bytesLeft;
 
-		CopyMemory(dptr, origDst, bytes);
+		CopyMemory(dptr, origDst, WINPR_ASSERTING_INT_CAST(size_t, bytes));
 		dptr += bytes;
 		valid <<= 1;
 	} while ((bytesLeft -= bytes) > 0);
 }
 
-static BOOL zgfx_decompress_segment(ZGFX_CONTEXT* zgfx, wStream* stream, size_t segmentSize)
+static inline BOOL zgfx_decompress_segment(ZGFX_CONTEXT* WINPR_RESTRICT zgfx,
+                                           wStream* WINPR_RESTRICT stream, size_t segmentSize)
 {
-	BYTE c;
-	BYTE flags;
+	BYTE c = 0;
+	BYTE flags = 0;
 	UINT32 extra = 0;
-	int opIndex;
-	UINT32 haveBits;
-	UINT32 inPrefix;
-	UINT32 count;
-	UINT32 distance;
-	BYTE* pbSegment;
-	size_t cbSegment;
+	int opIndex = 0;
+	UINT32 haveBits = 0;
+	UINT32 inPrefix = 0;
+	UINT32 count = 0;
+	UINT32 distance = 0;
+	BYTE* pbSegment = nullptr;
 
-	if (!zgfx || !stream)
+	WINPR_ASSERT(zgfx);
+	WINPR_ASSERT(stream);
+
+	if (segmentSize < 2)
 		return FALSE;
 
-	cbSegment = segmentSize - 1;
+	const size_t cbSegment = segmentSize - 1;
 
-	if ((Stream_GetRemainingLength(stream) < segmentSize) || (segmentSize < 1) ||
-	    (segmentSize > UINT32_MAX))
+	if (!Stream_CheckAndLogRequiredLength(TAG, stream, segmentSize) || (segmentSize > UINT32_MAX))
 		return FALSE;
 
 	Stream_Read_UINT8(stream, flags); /* header (1 byte) */
 	zgfx->OutputCount = 0;
 	pbSegment = Stream_Pointer(stream);
-	Stream_Seek(stream, cbSegment);
+	if (!Stream_SafeSeek(stream, cbSegment))
+		return FALSE;
 
 	if (!(flags & PACKET_COMPRESSED))
 	{
@@ -252,14 +278,20 @@ static BOOL zgfx_decompress_segment(ZGFX_CONTEXT* zgfx, wStream* stream, size_t 
 			return FALSE;
 
 		CopyMemory(zgfx->OutputBuffer, pbSegment, cbSegment);
-		zgfx->OutputCount = cbSegment;
+		zgfx->OutputCount = (UINT32)cbSegment;
 		return TRUE;
 	}
 
 	zgfx->pbInputCurrent = pbSegment;
 	zgfx->pbInputEnd = &pbSegment[cbSegment - 1];
 	/* NumberOfBitsToDecode = ((NumberOfBytesToDecode - 1) * 8) - ValueOfLastByte */
-	zgfx->cBitsRemaining = 8 * (cbSegment - 1) - *zgfx->pbInputEnd;
+	const size_t bits = 8u * (cbSegment - 1u);
+	if (bits > UINT32_MAX)
+		return FALSE;
+	if (bits < *zgfx->pbInputEnd)
+		return FALSE;
+
+	zgfx->cBitsRemaining = (UINT32)(bits - *zgfx->pbInputEnd);
 	zgfx->cBitsCurrent = 0;
 	zgfx->BitsCurrent = 0;
 
@@ -285,6 +317,7 @@ static BOOL zgfx_decompress_segment(ZGFX_CONTEXT* zgfx, wStream* stream, size_t 
 					zgfx_GetBits(zgfx, ZGFX_TOKEN_TABLE[opIndex].valueBits);
 					c = (BYTE)(ZGFX_TOKEN_TABLE[opIndex].valueBase + zgfx->bits);
 					zgfx->HistoryBuffer[zgfx->HistoryIndex] = c;
+					zgfx_history_buffer_filled(zgfx, 1);
 
 					if (++zgfx->HistoryIndex == zgfx->HistoryBufferSize)
 						zgfx->HistoryIndex = 0;
@@ -328,8 +361,18 @@ static BOOL zgfx_decompress_segment(ZGFX_CONTEXT* zgfx, wStream* stream, size_t 
 						if (count > sizeof(zgfx->OutputBuffer) - zgfx->OutputCount)
 							return FALSE;
 
-						zgfx_history_buffer_ring_read(
-						    zgfx, distance, &(zgfx->OutputBuffer[zgfx->OutputCount]), count);
+						if (distance > zgfx->HistoryFilled)
+						{
+							WLog_ERR(TAG,
+							         "match distance %" PRIu32 " beyond the %" PRIu32
+							         " bytes of history",
+							         distance, zgfx->HistoryFilled);
+							return FALSE;
+						}
+
+						zgfx_history_buffer_ring_read(zgfx, WINPR_ASSERTING_INT_CAST(int, distance),
+						                              &(zgfx->OutputBuffer[zgfx->OutputCount]),
+						                              count);
 						zgfx_history_buffer_ring_write(
 						    zgfx, &(zgfx->OutputBuffer[zgfx->OutputCount]), count);
 						zgfx->OutputCount += count;
@@ -344,6 +387,10 @@ static BOOL zgfx_decompress_segment(ZGFX_CONTEXT* zgfx, wStream* stream, size_t 
 						zgfx->BitsCurrent = 0;
 
 						if (count > sizeof(zgfx->OutputBuffer) - zgfx->OutputCount)
+							return FALSE;
+						else if (count > zgfx->cBitsRemaining / 8)
+							return FALSE;
+						else if (zgfx->pbInputCurrent + count > zgfx->pbInputEnd)
 							return FALSE;
 
 						CopyMemory(&(zgfx->OutputBuffer[zgfx->OutputCount]), zgfx->pbInputCurrent,
@@ -363,17 +410,50 @@ static BOOL zgfx_decompress_segment(ZGFX_CONTEXT* zgfx, wStream* stream, size_t 
 	return TRUE;
 }
 
-int zgfx_decompress(ZGFX_CONTEXT* zgfx, const BYTE* pSrcData, UINT32 SrcSize, BYTE** ppDstData,
-                    UINT32* pDstSize, UINT32 flags)
+static inline BOOL zgfx_append(ZGFX_CONTEXT* WINPR_RESTRICT zgfx,
+                               BYTE** WINPR_RESTRICT ppConcatenated, size_t uncompressedSize,
+                               size_t* WINPR_RESTRICT pUsed)
+{
+	WINPR_ASSERT(zgfx);
+	WINPR_ASSERT(ppConcatenated);
+	WINPR_ASSERT(pUsed);
+
+	const size_t used = *pUsed;
+	if (zgfx->OutputCount > UINT32_MAX - used)
+		return FALSE;
+
+	if (used + zgfx->OutputCount > uncompressedSize)
+		return FALSE;
+
+	BYTE* tmp = realloc(*ppConcatenated, used + zgfx->OutputCount + 64ull);
+	if (!tmp)
+		return FALSE;
+	*ppConcatenated = tmp;
+	CopyMemory(&tmp[used], zgfx->OutputBuffer, zgfx->OutputCount);
+	*pUsed = used + zgfx->OutputCount;
+	return TRUE;
+}
+
+int zgfx_decompress(ZGFX_CONTEXT* WINPR_RESTRICT zgfx, const BYTE* WINPR_RESTRICT pSrcData,
+                    UINT32 SrcSize, BYTE** WINPR_RESTRICT ppDstData,
+                    UINT32* WINPR_RESTRICT pDstSize, WINPR_ATTR_UNUSED UINT32 flags)
 {
 	int status = -1;
-	BYTE descriptor;
-	wStream* stream = Stream_New((BYTE*)pSrcData, SrcSize);
+	BYTE descriptor = 0;
+	wStream sbuffer = WINPR_C_ARRAY_INIT;
+	size_t used = 0;
+	BYTE* pConcatenated = nullptr;
+	wStream* stream = Stream_StaticConstInit(&sbuffer, pSrcData, SrcSize);
 
-	if (!stream)
-		return -1;
+	WINPR_ASSERT(zgfx);
+	WINPR_ASSERT(stream);
+	WINPR_ASSERT(ppDstData);
+	WINPR_ASSERT(pDstSize);
 
-	if (Stream_GetRemainingLength(stream) < 1)
+	*ppDstData = nullptr;
+	*pDstSize = 0;
+
+	if (!Stream_CheckAndLogRequiredLength(TAG, stream, 1))
 		goto fail;
 
 	Stream_Read_UINT8(stream, descriptor); /* descriptor (1 byte) */
@@ -383,46 +463,32 @@ int zgfx_decompress(ZGFX_CONTEXT* zgfx, const BYTE* pSrcData, UINT32 SrcSize, BY
 		if (!zgfx_decompress_segment(zgfx, stream, Stream_GetRemainingLength(stream)))
 			goto fail;
 
-		*ppDstData = NULL;
-
 		if (zgfx->OutputCount > 0)
-			*ppDstData = (BYTE*)malloc(zgfx->OutputCount);
-
-		if (!*ppDstData)
-			goto fail;
-
-		*pDstSize = zgfx->OutputCount;
-		CopyMemory(*ppDstData, zgfx->OutputBuffer, zgfx->OutputCount);
+		{
+			if (!zgfx_append(zgfx, &pConcatenated, zgfx->OutputCount, &used))
+				goto fail;
+			if (used != zgfx->OutputCount)
+				goto fail;
+			*ppDstData = pConcatenated;
+			*pDstSize = zgfx->OutputCount;
+		}
 	}
 	else if (descriptor == ZGFX_SEGMENTED_MULTIPART)
 	{
-		UINT32 segmentSize;
-		UINT16 segmentNumber;
-		UINT16 segmentCount;
-		UINT32 uncompressedSize;
-		BYTE* pConcatenated;
-		size_t used = 0;
+		UINT32 segmentSize = 0;
+		UINT16 segmentNumber = 0;
+		UINT16 segmentCount = 0;
+		UINT32 uncompressedSize = 0;
 
-		if (Stream_GetRemainingLength(stream) < 6)
+		if (!Stream_CheckAndLogRequiredLength(TAG, stream, 6))
 			goto fail;
 
 		Stream_Read_UINT16(stream, segmentCount);     /* segmentCount (2 bytes) */
 		Stream_Read_UINT32(stream, uncompressedSize); /* uncompressedSize (4 bytes) */
 
-		if (Stream_GetRemainingLength(stream) < segmentCount * sizeof(UINT32))
-			goto fail;
-
-		pConcatenated = (BYTE*)malloc(uncompressedSize);
-
-		if (!pConcatenated)
-			goto fail;
-
-		*ppDstData = pConcatenated;
-		*pDstSize = uncompressedSize;
-
 		for (segmentNumber = 0; segmentNumber < segmentCount; segmentNumber++)
 		{
-			if (Stream_GetRemainingLength(stream) < sizeof(UINT32))
+			if (!Stream_CheckAndLogRequiredLength(TAG, stream, sizeof(UINT32)))
 				goto fail;
 
 			Stream_Read_UINT32(stream, segmentSize); /* segmentSize (4 bytes) */
@@ -430,16 +496,15 @@ int zgfx_decompress(ZGFX_CONTEXT* zgfx, const BYTE* pSrcData, UINT32 SrcSize, BY
 			if (!zgfx_decompress_segment(zgfx, stream, segmentSize))
 				goto fail;
 
-			if (zgfx->OutputCount > UINT32_MAX - used)
+			if (!zgfx_append(zgfx, &pConcatenated, uncompressedSize, &used))
 				goto fail;
-
-			if (used + zgfx->OutputCount > uncompressedSize)
-				goto fail;
-
-			CopyMemory(pConcatenated, zgfx->OutputBuffer, zgfx->OutputCount);
-			pConcatenated += zgfx->OutputCount;
-			used += zgfx->OutputCount;
 		}
+
+		if (used != uncompressedSize)
+			goto fail;
+
+		*ppDstData = pConcatenated;
+		*pDstSize = uncompressedSize;
 	}
 	else
 	{
@@ -448,46 +513,613 @@ int zgfx_decompress(ZGFX_CONTEXT* zgfx, const BYTE* pSrcData, UINT32 SrcSize, BY
 
 	status = 1;
 fail:
-	Stream_Free(stream, FALSE);
+	if (status < 0)
+		free(pConcatenated);
 	return status;
 }
 
-static BOOL zgfx_compress_segment(ZGFX_CONTEXT* zgfx, wStream* s, const BYTE* pSrcData,
-                                  UINT32 SrcSize, UINT32* pFlags)
+#define ZGFX_MIN_MATCH_LENGTH 3u
+#define ZGFX_MAX_MATCH_LENGTH 65535u
+#define ZGFX_MATCH_HASH_BITS 15u
+#define ZGFX_MATCH_TABLE_SIZE (1ull << ZGFX_MATCH_HASH_BITS)
+#define ZGFX_MATCH_TABLE_DEPTH 4ull
+#define ZGFX_MATCH_TABLE_SLOTS (ZGFX_MATCH_TABLE_SIZE * ZGFX_MATCH_TABLE_DEPTH)
+
+typedef struct
 {
-	/* FIXME: Currently compression not implemented. Just copy the raw source */
-	if (!Stream_EnsureRemainingCapacity(s, SrcSize + 1))
+	BYTE* data;
+	size_t capacity;
+	size_t size;
+	UINT64 bitBuffer;
+	UINT32 bitCount;
+	BOOL error;
+} ZGFX_BIT_WRITER;
+
+static inline void zgfx_bit_writer_init(ZGFX_BIT_WRITER* WINPR_RESTRICT writer,
+                                        BYTE* WINPR_RESTRICT data, size_t capacity)
+{
+	writer->data = data;
+	writer->capacity = capacity;
+	writer->size = 0;
+	writer->bitBuffer = 0;
+	writer->bitCount = 0;
+	writer->error = FALSE;
+}
+
+static inline void zgfx_bit_writer_write(ZGFX_BIT_WRITER* WINPR_RESTRICT writer, UINT32 value,
+                                         UINT32 nbits)
+{
+	UINT32 mask = 0;
+
+	if (writer->error || (nbits == 0))
+		return;
+
+	if (nbits >= 32)
+		mask = UINT32_MAX;
+	else
+		mask = (1u << nbits) - 1u;
+
+	writer->bitBuffer = (writer->bitBuffer << nbits) | (value & mask);
+	writer->bitCount += nbits;
+
+	while (writer->bitCount >= 8)
 	{
-		WLog_ERR(TAG, "Stream_EnsureRemainingCapacity failed!");
+		const UINT32 shift = writer->bitCount - 8;
+
+		if (writer->size >= writer->capacity)
+		{
+			writer->error = TRUE;
+			return;
+		}
+
+		writer->data[writer->size++] = (BYTE)((writer->bitBuffer >> shift) & 0xFF);
+		writer->bitCount -= 8;
+		writer->bitBuffer &= (writer->bitCount != 0) ? ((1ull << writer->bitCount) - 1ull) : 0ull;
+	}
+}
+
+static inline UINT32 zgfx_bit_writer_align(ZGFX_BIT_WRITER* WINPR_RESTRICT writer)
+{
+	const UINT32 padding = (8 - writer->bitCount) & 7;
+	if (padding != 0)
+		zgfx_bit_writer_write(writer, 0, padding);
+	return padding;
+}
+
+static inline BOOL zgfx_bit_writer_write_bytes(ZGFX_BIT_WRITER* WINPR_RESTRICT writer,
+                                               const BYTE* WINPR_RESTRICT data, UINT32 count)
+{
+	if ((writer->bitCount != 0) || (count > writer->capacity - writer->size))
+	{
+		writer->error = TRUE;
 		return FALSE;
 	}
 
-	(*pFlags) |= ZGFX_PACKET_COMPR_TYPE_RDP8; /* RDP 8.0 compression format */
-	Stream_Write_UINT8(s, (*pFlags));         /* header (1 byte) */
-	Stream_Write(s, pSrcData, SrcSize);
+	CopyMemory(&writer->data[writer->size], data, count);
+	writer->size += count;
 	return TRUE;
 }
 
-int zgfx_compress_to_stream(ZGFX_CONTEXT* zgfx, wStream* sDst, const BYTE* pUncompressed,
-                            UINT32 uncompressedSize, UINT32* pFlags)
+static inline BOOL zgfx_bit_writer_finish(ZGFX_BIT_WRITER* WINPR_RESTRICT writer,
+                                          UINT32* WINPR_RESTRICT pSize)
 {
-	int fragment;
-	UINT16 maxLength;
-	UINT32 totalLength;
+	const UINT32 unusedBits = (writer->bitCount != 0) ? (8 - writer->bitCount) : 0;
+
+	if (writer->error)
+		return FALSE;
+
+	if (writer->bitCount != 0)
+	{
+		if (writer->size >= writer->capacity)
+		{
+			writer->error = TRUE;
+			return FALSE;
+		}
+
+		writer->data[writer->size++] = (BYTE)((writer->bitBuffer << unusedBits) & 0xFF);
+		writer->bitBuffer = 0;
+		writer->bitCount = 0;
+	}
+
+	if (writer->size >= writer->capacity)
+	{
+		writer->error = TRUE;
+		return FALSE;
+	}
+
+	/* The last byte of a compressed segment is the count of unused bits in
+	 * the preceding byte. The five reserved high bits are zero. */
+	writer->data[writer->size++] = (BYTE)unusedBits;
+	*pSize = WINPR_ASSERTING_INT_CAST(uint32_t, writer->size);
+	return TRUE;
+}
+
+static inline UINT32 zgfx_floor_log2(UINT32 value)
+{
+	UINT32 result = 0;
+
+	while (value >>= 1)
+		result++;
+
+	return result;
+}
+
+static inline UINT32 zgfx_match_length_cost(UINT32 length)
+{
+	if (length == 3)
+		return 1;
+
+	return 2 * zgfx_floor_log2(length);
+}
+
+static inline void zgfx_encode_match_length(ZGFX_BIT_WRITER* WINPR_RESTRICT writer, UINT32 length)
+{
+	if (length == 3)
+	{
+		zgfx_bit_writer_write(writer, 0, 1);
+		return;
+	}
+
+	const UINT32 bits = zgfx_floor_log2(length);
+
+	/* bits - 1 one-bits followed by a zero-bit, then a bits-wide value. */
+	for (UINT32 i = 1; i < bits; i++)
+		zgfx_bit_writer_write(writer, 1, 1);
+	zgfx_bit_writer_write(writer, 0, 1);
+	zgfx_bit_writer_write(writer, length - (1u << bits), bits);
+}
+
+static inline UINT32 zgfx_literal_cost(const ZGFX_CONTEXT* WINPR_RESTRICT zgfx, BYTE value)
+{
+	return zgfx->LiteralTokenLength[value];
+}
+
+static inline const ZGFX_TOKEN* zgfx_find_match_token(UINT32 distance)
+{
+	for (size_t i = 0; ZGFX_TOKEN_TABLE[i].prefixLength != 0; i++)
+	{
+		const ZGFX_TOKEN* token = &ZGFX_TOKEN_TABLE[i];
+		const UINT64 maximum = (UINT64)token->valueBase + (1ull << token->valueBits) - 1ull;
+
+		if ((token->tokenType == 1) && (distance >= token->valueBase) && (distance <= maximum))
+			return token;
+	}
+
+	return nullptr;
+}
+
+static inline UINT32 zgfx_match_cost(UINT32 distance, UINT32 length)
+{
+	const ZGFX_TOKEN* token = zgfx_find_match_token(distance);
+
+	if (!token)
+		return UINT32_MAX;
+
+	return token->prefixLength + token->valueBits + zgfx_match_length_cost(length);
+}
+
+static inline void zgfx_encode_literal(ZGFX_BIT_WRITER* WINPR_RESTRICT writer,
+                                       const ZGFX_CONTEXT* WINPR_RESTRICT zgfx, BYTE value)
+{
+	const UINT32 length = zgfx->LiteralTokenLength[value];
+
+	if (length < 9)
+	{
+		zgfx_bit_writer_write(writer, zgfx->LiteralTokenCode[value], length);
+		return;
+	}
+
+	/* Generic literal: a zero bit followed by the literal byte. */
+	zgfx_bit_writer_write(writer, ZGFX_TOKEN_TABLE[0].prefixCode, ZGFX_TOKEN_TABLE[0].prefixLength);
+	zgfx_bit_writer_write(writer, value, 8);
+}
+
+static inline BOOL zgfx_encode_match(ZGFX_BIT_WRITER* WINPR_RESTRICT writer, UINT32 distance,
+                                     UINT32 length)
+{
+	const ZGFX_TOKEN* token = zgfx_find_match_token(distance);
+
+	if (!token || (distance < token->valueBase))
+		return FALSE;
+
+	zgfx_bit_writer_write(writer, token->prefixCode, token->prefixLength);
+	zgfx_bit_writer_write(writer, distance - token->valueBase, token->valueBits);
+	zgfx_encode_match_length(writer, length);
+	return !writer->error;
+}
+
+static inline UINT32 zgfx_hash3(const BYTE* WINPR_RESTRICT value)
+{
+	UINT32 hash = ((UINT32)value[0] << 16) ^ ((UINT32)value[1] << 8) ^ value[2];
+	hash *= 2654435761u;
+	return hash >> (32 - ZGFX_MATCH_HASH_BITS);
+}
+
+static BOOL zgfx_match_table_ensure(ZGFX_CONTEXT* WINPR_RESTRICT zgfx)
+{
+	if (!zgfx->Compressor)
+		return FALSE;
+
+	if (!zgfx->MatchTable)
+	{
+		zgfx->MatchTable = (UINT64*)calloc(ZGFX_MATCH_TABLE_SLOTS, sizeof(UINT64));
+		if (!zgfx->MatchTable)
+			return FALSE;
+	}
+
+	if (!zgfx->MatchTableCursor)
+	{
+		zgfx->MatchTableCursor = (UINT8*)calloc(ZGFX_MATCH_TABLE_SIZE, sizeof(UINT8));
+		if (!zgfx->MatchTableCursor)
+			return FALSE;
+	}
+
+	return TRUE;
+}
+
+static void zgfx_match_insert(ZGFX_CONTEXT* WINPR_RESTRICT zgfx, UINT64 position,
+                              const BYTE* WINPR_RESTRICT key)
+{
+	const UINT32 hash = zgfx_hash3(key);
+	const size_t first = (size_t)hash * ZGFX_MATCH_TABLE_DEPTH;
+	const UINT64 encoded = position + 1u;
+
+	/* Positions are inserted in monotonically increasing order. Empty lanes are
+	 * filled in order, and once all lanes are populated replacing the oldest
+	 * entry is therefore exactly a round-robin sequence. Track that sequence
+	 * instead of scanning all lanes on every inserted byte. */
+	size_t selected = zgfx->MatchTableCursor[hash];
+	zgfx->MatchTableCursor[hash] = (UINT8)((selected + 1) % ZGFX_MATCH_TABLE_DEPTH);
+
+	/* Store the absolute position plus one so that zero can denote an empty
+	 * slot. Keeping the full position avoids aliasing after long-lived sessions
+	 * have compressed more than 4 GB. */
+	zgfx->MatchTable[first + selected] = encoded;
+}
+
+static inline BYTE zgfx_compressor_byte_at(ZGFX_CONTEXT* WINPR_RESTRICT zgfx,
+                                           const BYTE* WINPR_RESTRICT pSrcData, UINT64 base,
+                                           UINT64 position)
+{
+	if (position >= base)
+		return pSrcData[position - base];
+
+	const UINT32 back = WINPR_ASSERTING_INT_CAST(uint32_t, base - position);
+	const UINT32 index =
+	    (zgfx->HistoryIndex + zgfx->HistoryBufferSize - back) % zgfx->HistoryBufferSize;
+	return zgfx->HistoryBuffer[index];
+}
+
+static inline UINT32 zgfx_common_prefix_length(const BYTE* WINPR_RESTRICT a,
+                                               const BYTE* WINPR_RESTRICT b, UINT32 maximumLength)
+{
+	size_t length = 0;
+
+	while (length + sizeof(UINT64) <= maximumLength)
+	{
+		UINT64 av = 0;
+		UINT64 bv = 0;
+		CopyMemory(&av, &a[length], sizeof(av));
+		CopyMemory(&bv, &b[length], sizeof(bv));
+		if (av != bv)
+			break;
+		length += sizeof(UINT64);
+	}
+
+	while ((length < maximumLength) && (a[length] == b[length]))
+		length++;
+
+	return WINPR_ASSERTING_INT_CAST(UINT32, length);
+}
+
+static BOOL zgfx_find_match(ZGFX_CONTEXT* WINPR_RESTRICT zgfx, const BYTE* WINPR_RESTRICT pSrcData,
+                            UINT32 SrcSize, UINT32 position, UINT64 base,
+                            UINT32* WINPR_RESTRICT pDistance, UINT32* WINPR_RESTRICT pLength)
+{
+	UINT32 bestLength = 0;
+	UINT32 bestDistance = 0;
+
+	if ((position + ZGFX_MIN_MATCH_LENGTH > SrcSize) || !zgfx->MatchTable)
+		return FALSE;
+
+	const UINT64 current = base + position;
+	const UINT32 hash = zgfx_hash3(&pSrcData[position]);
+	const size_t first = (size_t)hash * ZGFX_MATCH_TABLE_DEPTH;
+	UINT64 oldest = (base >= zgfx->HistoryFilled) ? (base - zgfx->HistoryFilled) : 0;
+
+	if (current > zgfx->HistoryBufferSize)
+	{
+		const UINT64 windowStart = current - zgfx->HistoryBufferSize;
+		if (windowStart > oldest)
+			oldest = windowStart;
+	}
+
+	for (size_t i = 0; i < ZGFX_MATCH_TABLE_DEPTH; i++)
+	{
+		const UINT64 stored = zgfx->MatchTable[first + i];
+
+		if ((stored == 0) || (stored - 1u >= current))
+			continue;
+
+		const UINT64 distance64 = current - (stored - 1u);
+		if (distance64 > zgfx->HistoryBufferSize)
+			continue;
+
+		const UINT32 distance32 = WINPR_ASSERTING_INT_CAST(uint32_t, distance64);
+		const UINT64 candidate = current - distance32;
+		if (candidate < oldest)
+			continue;
+
+		const UINT32 maximumLength =
+		    MIN(SrcSize - position, WINPR_ASSERTING_INT_CAST(uint32_t, ZGFX_MAX_MATCH_LENGTH));
+		UINT32 length = 0;
+
+		if (candidate >= base)
+		{
+			length = zgfx_common_prefix_length(&pSrcData[candidate - base], &pSrcData[position],
+			                                   maximumLength);
+		}
+		else
+		{
+			while ((length < maximumLength) &&
+			       (zgfx_compressor_byte_at(zgfx, pSrcData, base, candidate + length) ==
+			        pSrcData[position + length]))
+			{
+				length++;
+			}
+		}
+
+		if ((length >= ZGFX_MIN_MATCH_LENGTH) && (length > bestLength))
+		{
+			bestLength = length;
+			bestDistance = distance32;
+			if (bestLength == maximumLength)
+				break;
+		}
+	}
+
+	if (bestLength == 0)
+		return FALSE;
+
+	*pDistance = bestDistance;
+	*pLength = bestLength;
+	return TRUE;
+}
+
+static BOOL zgfx_match_is_worthwhile(const ZGFX_CONTEXT* WINPR_RESTRICT zgfx, UINT32 distance,
+                                     UINT32 length, const BYTE* WINPR_RESTRICT pSrcData,
+                                     UINT32 position)
+{
+	const UINT32 matchCost = zgfx_match_cost(distance, length);
+	UINT32 literalCost = 0;
+
+	if (matchCost == UINT32_MAX)
+		return FALSE;
+
+	for (UINT32 i = 0; i < length; i++)
+	{
+		literalCost += zgfx_literal_cost(zgfx, pSrcData[position + i]);
+		if (literalCost > matchCost)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+static BOOL zgfx_flush_literal_run(ZGFX_BIT_WRITER* WINPR_RESTRICT writer,
+                                   const ZGFX_CONTEXT* WINPR_RESTRICT zgfx,
+                                   const BYTE* WINPR_RESTRICT pSrcData, UINT32 position,
+                                   UINT32 length)
+{
+	UINT32 offset = 0;
+
+	while (offset < length)
+	{
+		const UINT32 count = MIN(length - offset, 32767u);
+		UINT32 literalCost = 0;
+
+		for (UINT32 i = 0; i < count; i++)
+			literalCost += zgfx_literal_cost(zgfx, pSrcData[position + offset + i]);
+
+		/* A distance token with value zero introduces a byte-aligned unencoded
+		 * byte run: 10001 00000, a 15-bit count, zero padding to the next byte
+		 * boundary, then the literal bytes themselves. Use it only when the
+		 * run representation is smaller than Huffman-encoding the literals. */
+		const UINT32 controlCost = 5 + 5 + 15;
+		const UINT32 padding = (8 - ((writer->bitCount + controlCost) & 7)) & 7;
+		const UINT32 unencodedCost = controlCost + padding + 8 * count;
+
+		if (unencodedCost < literalCost)
+		{
+			zgfx_bit_writer_write(writer, 17, 5); /* distance prefix 10001 */
+			zgfx_bit_writer_write(writer, 0, 5);  /* distance value zero */
+			zgfx_bit_writer_write(writer, count, 15);
+			zgfx_bit_writer_align(writer);
+			if (!zgfx_bit_writer_write_bytes(writer, &pSrcData[position + offset], count))
+				return FALSE;
+		}
+		else
+		{
+			for (UINT32 i = 0; i < count; i++)
+			{
+				zgfx_encode_literal(writer, zgfx, pSrcData[position + offset + i]);
+				if (writer->error)
+					return FALSE;
+			}
+		}
+
+		offset += count;
+	}
+
+	return !writer->error;
+}
+
+static inline UINT32 zgfx_literal_run_stride(UINT32 literalRun)
+{
+	/* High entropy data rarely yields matches. Keep probing it, but at a
+	 * reduced rate after a substantial literal run. This bounds the worst-case
+	 * cost of already-compressed payloads without affecting the bitstream
+	 * format; skipped positions are simply encoded as literals. */
+	if (literalRun < 256)
+		return 1;
+	if (literalRun < 1024)
+		return 4;
+	return 64;
+}
+
+static BOOL zgfx_compress_encode_segment(ZGFX_CONTEXT* WINPR_RESTRICT zgfx,
+                                         const BYTE* WINPR_RESTRICT pSrcData, UINT32 SrcSize,
+                                         BYTE** WINPR_RESTRICT ppCompressed,
+                                         UINT32* WINPR_RESTRICT pCompressedSize)
+{
+	ZGFX_BIT_WRITER writer = WINPR_C_ARRAY_INIT;
+	const UINT64 base = zgfx->HistoryPosition;
+	const size_t capacity = (size_t)SrcSize + SrcSize / 8 + 16;
+	BYTE* compressed = nullptr;
+	size_t indexed = 0;
+	UINT32 position = 0;
+	UINT32 literalRun = 0;
+	UINT32 literalStart = 0;
+	UINT32 literalLength = 0;
+
+	*ppCompressed = nullptr;
+	*pCompressedSize = 0;
+
+	if (!zgfx_match_table_ensure(zgfx))
+		return FALSE;
+
+	compressed = (BYTE*)malloc(capacity);
+	if (!compressed)
+		return FALSE;
+
+	zgfx_bit_writer_init(&writer, compressed, capacity);
+
+	while (position < SrcSize)
+	{
+		UINT32 distance = 0;
+		UINT32 length = 0;
+		const UINT32 stride = zgfx_literal_run_stride(literalRun);
+		const BOOL probe = (position & (stride - 1)) == 0;
+
+		while (indexed < position)
+		{
+			if (((indexed & (stride - 1)) == 0) && (indexed + ZGFX_MIN_MATCH_LENGTH <= SrcSize))
+				zgfx_match_insert(zgfx, base + indexed, &pSrcData[indexed]);
+			indexed++;
+		}
+
+		if (probe && zgfx_find_match(zgfx, pSrcData, SrcSize, position, base, &distance, &length) &&
+		    zgfx_match_is_worthwhile(zgfx, distance, length, pSrcData, position))
+		{
+			if (!zgfx_flush_literal_run(&writer, zgfx, pSrcData, literalStart, literalLength))
+				goto fail;
+			literalLength = 0;
+
+			if (!zgfx_encode_match(&writer, distance, length))
+				goto fail;
+			position += length;
+			literalRun = 0;
+		}
+		else
+		{
+			if (literalLength == 0)
+				literalStart = position;
+			literalLength++;
+			position++;
+			literalRun++;
+		}
+	}
+
+	if (!zgfx_flush_literal_run(&writer, zgfx, pSrcData, literalStart, literalLength))
+		goto fail;
+
+	/* Keep positions near the end of this segment available to later segments. */
+	while (indexed + ZGFX_MIN_MATCH_LENGTH <= SrcSize)
+	{
+		zgfx_match_insert(zgfx, base + indexed, &pSrcData[indexed]);
+		indexed++;
+	}
+
+	if (!zgfx_bit_writer_finish(&writer, pCompressedSize))
+		goto fail;
+
+	*ppCompressed = compressed;
+	return TRUE;
+
+fail:
+	free(compressed);
+	return FALSE;
+}
+
+static BOOL zgfx_compress_segment(ZGFX_CONTEXT* WINPR_RESTRICT zgfx, wStream* WINPR_RESTRICT s,
+                                  const BYTE* WINPR_RESTRICT pSrcData, UINT32 SrcSize,
+                                  UINT32* WINPR_RESTRICT pFlags)
+{
+	BYTE* compressed = nullptr;
+	UINT32 compressedSize = 0;
+	BOOL useCompressed = FALSE;
+	UINT32 flags = ZGFX_PACKET_COMPR_TYPE_RDP8;
+
+	if (zgfx_compress_encode_segment(zgfx, pSrcData, SrcSize, &compressed, &compressedSize))
+		useCompressed = (compressedSize < SrcSize);
+
+	/* An empty input cannot be represented by a zero-length uncompressed
+	 * payload: the compressed representation carries just the bit-count byte. */
+	if ((SrcSize == 0) && compressed)
+		useCompressed = TRUE;
+
+	if (!useCompressed)
+		free(compressed);
+	else
+		flags |= PACKET_COMPRESSED;
+
+	if (!Stream_EnsureRemainingCapacity(s, (useCompressed ? compressedSize : SrcSize) + 1ull))
+	{
+		WLog_ERR(TAG, "Stream_EnsureRemainingCapacity failed!");
+		if (useCompressed)
+			free(compressed);
+		return FALSE;
+	}
+
+	(*pFlags) |= flags;
+	Stream_Write_UINT8(s, WINPR_ASSERTING_INT_CAST(uint8_t, flags)); /* header (1 byte) */
+
+	if (useCompressed)
+	{
+		Stream_Write(s, compressed, compressedSize);
+		free(compressed);
+	}
+	else
+	{
+		Stream_Write(s, pSrcData, SrcSize);
+	}
+
+	/* Every byte visible to the receiver is part of the compression history,
+	 * regardless of whether this segment was sent compressed or raw. */
+	zgfx_history_buffer_ring_write(zgfx, pSrcData, SrcSize);
+	return TRUE;
+}
+
+int zgfx_compress_to_stream(ZGFX_CONTEXT* WINPR_RESTRICT zgfx, wStream* WINPR_RESTRICT sDst,
+                            const BYTE* WINPR_RESTRICT pUncompressed, UINT32 uncompressedSize,
+                            UINT32* WINPR_RESTRICT pFlags)
+{
+	int fragment = 0;
+	UINT16 maxLength = 0;
+	UINT32 totalLength = 0;
 	size_t posSegmentCount = 0;
-	const BYTE* pSrcData;
+	const BYTE* pSrcData = nullptr;
 	int status = 0;
 	maxLength = ZGFX_SEGMENTED_MAXSIZE;
 	totalLength = uncompressedSize;
 	pSrcData = pUncompressed;
 
-	for (fragment = 0; (totalLength > 0) || (fragment == 0); fragment++)
+	for (; (totalLength > 0) || (fragment == 0); fragment++)
 	{
-		UINT32 SrcSize;
-		size_t posDstSize;
-		size_t posDataStart;
-		UINT32 DstSize;
-		SrcSize = (totalLength > maxLength) ? maxLength : totalLength;
+		size_t posDstSize = 0;
+		size_t posDataStart = 0;
+
+		const UINT32 SrcSize = (totalLength > maxLength) ? maxLength : totalLength;
 		posDstSize = 0;
 		totalLength -= SrcSize;
 
@@ -528,10 +1160,14 @@ int zgfx_compress_to_stream(ZGFX_CONTEXT* zgfx, wStream* sDst, const BYTE* pUnco
 		if (posDstSize)
 		{
 			/* Fill segment data size */
-			DstSize = Stream_GetPosition(sDst) - posDataStart;
-			Stream_SetPosition(sDst, posDstSize);
-			Stream_Write_UINT32(sDst, DstSize);
-			Stream_SetPosition(sDst, posDataStart + DstSize);
+			const size_t DstSize = Stream_GetPosition(sDst) - posDataStart;
+			if (DstSize > UINT32_MAX)
+				return -1;
+			if (!Stream_SetPosition(sDst, posDstSize))
+				return -1;
+			Stream_Write_UINT32(sDst, (UINT32)DstSize);
+			if (!Stream_SetPosition(sDst, posDataStart + DstSize))
+				return -1;
 		}
 
 		pSrcData += SrcSize;
@@ -542,40 +1178,79 @@ int zgfx_compress_to_stream(ZGFX_CONTEXT* zgfx, wStream* sDst, const BYTE* pUnco
 	/* fill back segmentCount */
 	if (posSegmentCount)
 	{
-		Stream_SetPosition(sDst, posSegmentCount);
-		Stream_Write_UINT16(sDst, fragment);
-		Stream_SetPosition(sDst, Stream_Length(sDst));
+		if (!Stream_SetPosition(sDst, posSegmentCount))
+			return -1;
+		Stream_Write_UINT16(sDst, WINPR_ASSERTING_INT_CAST(uint16_t, fragment));
+		if (!Stream_SetPosition(sDst, Stream_Length(sDst)))
+			return -1;
 	}
 
 	return status;
 }
 
-int zgfx_compress(ZGFX_CONTEXT* zgfx, const BYTE* pSrcData, UINT32 SrcSize, BYTE** ppDstData,
-                  UINT32* pDstSize, UINT32* pFlags)
+int zgfx_compress(ZGFX_CONTEXT* WINPR_RESTRICT zgfx, const BYTE* WINPR_RESTRICT pSrcData,
+                  UINT32 SrcSize, BYTE** WINPR_RESTRICT ppDstData, UINT32* WINPR_RESTRICT pDstSize,
+                  UINT32* WINPR_RESTRICT pFlags)
 {
-	int status;
-	wStream* s = Stream_New(NULL, SrcSize);
+	int status = 0;
+	/* Stream_New rejects a zero sized allocation, but an empty input is valid. */
+	wStream* s = Stream_New(nullptr, (SrcSize > 0) ? SrcSize : 1);
+	if (!s)
+		return -1;
 	status = zgfx_compress_to_stream(zgfx, s, pSrcData, SrcSize, pFlags);
-	(*ppDstData) = Stream_Buffer(s);
-	(*pDstSize) = Stream_GetPosition(s);
+	const size_t pos = Stream_GetPosition(s);
+	if (pos > UINT32_MAX)
+		status = -1;
+	else
+	{
+		(*ppDstData) = Stream_Buffer(s);
+		(*pDstSize) = (UINT32)pos;
+	}
 	Stream_Free(s, FALSE);
 	return status;
 }
 
-void zgfx_context_reset(ZGFX_CONTEXT* zgfx, BOOL flush)
+void zgfx_context_reset(ZGFX_CONTEXT* WINPR_RESTRICT zgfx, WINPR_ATTR_UNUSED BOOL flush)
 {
 	zgfx->HistoryIndex = 0;
+	zgfx->HistoryFilled = 0;
+	zgfx->HistoryPosition = 0;
+
+	if (zgfx->MatchTable)
+		ZeroMemory(zgfx->MatchTable, ZGFX_MATCH_TABLE_SLOTS * sizeof(UINT64));
+	if (zgfx->MatchTableCursor)
+		ZeroMemory(zgfx->MatchTableCursor, ZGFX_MATCH_TABLE_SIZE * sizeof(UINT8));
 }
 
 ZGFX_CONTEXT* zgfx_context_new(BOOL Compressor)
 {
-	ZGFX_CONTEXT* zgfx;
+	ZGFX_CONTEXT* zgfx = nullptr;
 	zgfx = (ZGFX_CONTEXT*)calloc(1, sizeof(ZGFX_CONTEXT));
 
 	if (zgfx)
 	{
 		zgfx->Compressor = Compressor;
 		zgfx->HistoryBufferSize = sizeof(zgfx->HistoryBuffer);
+
+		for (size_t i = 0; i < 256; i++)
+		{
+			/* Generic literal encoding costs one prefix bit plus eight value bits. */
+			zgfx->LiteralTokenLength[i] = 9;
+			zgfx->LiteralTokenCode[i] = 0;
+		}
+
+		for (size_t i = 0; ZGFX_TOKEN_TABLE[i].prefixLength != 0; i++)
+		{
+			const ZGFX_TOKEN* token = &ZGFX_TOKEN_TABLE[i];
+			if ((token->tokenType == 0) && (token->valueBits == 0))
+			{
+				zgfx->LiteralTokenLength[token->valueBase] =
+				    WINPR_ASSERTING_INT_CAST(uint8_t, token->prefixLength);
+				zgfx->LiteralTokenCode[token->valueBase] =
+				    WINPR_ASSERTING_INT_CAST(uint16_t, token->prefixCode);
+			}
+		}
+
 		zgfx_context_reset(zgfx, FALSE);
 	}
 
@@ -584,5 +1259,10 @@ ZGFX_CONTEXT* zgfx_context_new(BOOL Compressor)
 
 void zgfx_context_free(ZGFX_CONTEXT* zgfx)
 {
+	if (zgfx)
+	{
+		free(zgfx->MatchTable);
+		free(zgfx->MatchTableCursor);
+	}
 	free(zgfx);
 }

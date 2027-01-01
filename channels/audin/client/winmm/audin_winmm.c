@@ -19,9 +19,7 @@
  * limitations under the License.
  */
 
-#ifdef HAVE_CONFIG_H
-#include "config.h"
-#endif
+#include <freerdp/config.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,13 +29,20 @@
 #include <mmsystem.h>
 
 #include <winpr/crt.h>
+#include <winpr/wtsapi.h>
 #include <winpr/cmdline.h>
+#include <freerdp/freerdp.h>
 #include <freerdp/addin.h>
 #include <freerdp/client/audin.h>
 
 #include "audin_main.h"
 
-typedef struct _AudinWinmmDevice
+/* fix missing definitions in mingw */
+#ifndef WAVE_MAPPED_DEFAULT_COMMUNICATION_DEVICE
+#define WAVE_MAPPED_DEFAULT_COMMUNICATION_DEVICE 0x0010
+#endif
+
+typedef struct
 {
 	IAudinDevice iface;
 
@@ -86,7 +91,7 @@ static void CALLBACK waveInProc(HWAVEIN hWaveIn, UINT uMsg, DWORD_PTR dwInstance
 					format.wBitsPerSample = winmm->pwfx_cur->wBitsPerSample;
 					format.wFormatTag = winmm->pwfx_cur->wFormatTag;
 
-					if ((error = winmm->receive(&format, pWaveHdr->lpData,
+					if ((error = winmm->receive(&format, (const BYTE*)pWaveHdr->lpData,
 					                            pWaveHdr->dwBytesRecorded, winmm->user_data)))
 						break;
 
@@ -114,13 +119,14 @@ static BOOL log_mmresult(AudinWinmmDevice* winmm, const char* what, MMRESULT res
 {
 	if (result != MMSYSERR_NOERROR)
 	{
-		CHAR buffer[8192] = { 0 };
-		CHAR msg[8192] = { 0 };
-		CHAR cmsg[8192] = { 0 };
+		CHAR buffer[8192] = WINPR_C_ARRAY_INIT;
+		CHAR msg[8192] = WINPR_C_ARRAY_INIT;
+		CHAR cmsg[8192] = WINPR_C_ARRAY_INIT;
 		waveInGetErrorTextA(result, buffer, sizeof(buffer));
 
-		_snprintf(msg, sizeof(msg) - 1, "%s failed. %" PRIu32 " [%s]", what, result, buffer);
-		_snprintf(cmsg, sizeof(cmsg) - 1, "audin_winmm_thread_func reported an error '%s'", msg);
+		(void)_snprintf(msg, sizeof(msg) - 1, "%s failed. %" PRIu32 " [%s]", what, result, buffer);
+		(void)_snprintf(cmsg, sizeof(cmsg) - 1, "audin_winmm_thread_func reported an error '%s'",
+		                msg);
 		WLog_Print(winmm->log, WLOG_DEBUG, "%s", msg);
 		if (winmm->rdpcontext)
 			setChannelError(winmm->rdpcontext, ERROR_INTERNAL_ERROR, cmsg);
@@ -132,7 +138,7 @@ static BOOL log_mmresult(AudinWinmmDevice* winmm, const char* what, MMRESULT res
 static BOOL test_format_supported(const PWAVEFORMATEX pwfx)
 {
 	MMRESULT rc;
-	WAVEINCAPSA caps = { 0 };
+	WAVEINCAPSA caps = WINPR_C_ARRAY_INIT;
 
 	rc = waveInGetDevCapsA(WAVE_MAPPER, &caps, sizeof(caps));
 	if (rc != MMSYSERR_NOERROR)
@@ -156,7 +162,7 @@ static BOOL test_format_supported(const PWAVEFORMATEX pwfx)
 			return FALSE;
 	}
 
-	rc = waveInOpen(NULL, WAVE_MAPPER, pwfx, 0, 0,
+	rc = waveInOpen(nullptr, WAVE_MAPPER, pwfx, 0, 0,
 	                WAVE_FORMAT_QUERY | WAVE_MAPPED_DEFAULT_COMMUNICATION_DEVICE);
 	return (rc == MMSYSERR_NOERROR);
 }
@@ -164,15 +170,12 @@ static BOOL test_format_supported(const PWAVEFORMATEX pwfx)
 static DWORD WINAPI audin_winmm_thread_func(LPVOID arg)
 {
 	AudinWinmmDevice* winmm = (AudinWinmmDevice*)arg;
-	char* buffer;
-	int size, i;
-	WAVEHDR waveHdr[4] = { 0 };
-	DWORD status;
-	MMRESULT rc;
+	WAVEHDR waveHdr[4] = WINPR_C_ARRAY_INIT;
+	DWORD status = 0;
+	MMRESULT rc = 0;
 
 	if (!winmm->hWaveIn)
 	{
-		MMRESULT rc;
 		rc = waveInOpen(&winmm->hWaveIn, WAVE_MAPPER, winmm->pwfx_cur, (DWORD_PTR)waveInProc,
 		                (DWORD_PTR)winmm,
 		                CALLBACK_FUNCTION | WAVE_MAPPED_DEFAULT_COMMUNICATION_DEVICE);
@@ -180,26 +183,28 @@ static DWORD WINAPI audin_winmm_thread_func(LPVOID arg)
 			return ERROR_INTERNAL_ERROR;
 	}
 
-	size =
-	    (winmm->pwfx_cur->wBitsPerSample * winmm->pwfx_cur->nChannels * winmm->frames_per_packet +
-	     7) /
-	    8;
+	const size_t framesize =
+	    1ull * winmm->pwfx_cur->wBitsPerSample / 8ull * winmm->pwfx_cur->nChannels;
+	if (framesize > UINT32_MAX)
+		return ERROR_INTERNAL_ERROR;
 
-	for (i = 0; i < 4; i++)
+	const size_t size = framesize * winmm->frames_per_packet;
+	if (size > UINT32_MAX)
+		return ERROR_INTERNAL_ERROR;
+	for (int i = 0; i < 4; i++)
 	{
-		buffer = (char*)malloc(size);
+		char* buffer = (char*)calloc(framesize, winmm->frames_per_packet);
 
 		if (!buffer)
 			return CHANNEL_RC_NO_MEMORY;
 
-		waveHdr[i].dwBufferLength = size;
+		waveHdr[i].dwBufferLength = WINPR_ASSERTING_INT_CAST(DWORD, size);
 		waveHdr[i].dwFlags = 0;
 		waveHdr[i].lpData = buffer;
 		rc = waveInPrepareHeader(winmm->hWaveIn, &waveHdr[i], sizeof(waveHdr[i]));
 
 		if (!log_mmresult(winmm, "waveInPrepareHeader", rc))
 		{
-
 		}
 
 		rc = waveInAddBuffer(winmm->hWaveIn, &waveHdr[i], sizeof(waveHdr[i]));
@@ -232,13 +237,12 @@ static DWORD WINAPI audin_winmm_thread_func(LPVOID arg)
 	{
 	}
 
-	for (i = 0; i < 4; i++)
+	for (int i = 0; i < 4; i++)
 	{
 		rc = waveInUnprepareHeader(winmm->hWaveIn, &waveHdr[i], sizeof(waveHdr[i]));
 
 		if (!log_mmresult(winmm, "waveInUnprepareHeader", rc))
 		{
-
 		}
 
 		free(waveHdr[i].lpData);
@@ -250,7 +254,7 @@ static DWORD WINAPI audin_winmm_thread_func(LPVOID arg)
 	{
 	}
 
-	winmm->hWaveIn = NULL;
+	winmm->hWaveIn = nullptr;
 	return 0;
 }
 
@@ -261,13 +265,12 @@ static DWORD WINAPI audin_winmm_thread_func(LPVOID arg)
  */
 static UINT audin_winmm_free(IAudinDevice* device)
 {
-	UINT32 i;
 	AudinWinmmDevice* winmm = (AudinWinmmDevice*)device;
 
 	if (!winmm)
 		return ERROR_INVALID_PARAMETER;
 
-	for (i = 0; i < winmm->cFormats; i++)
+	for (UINT32 i = 0; i < winmm->cFormats; i++)
 	{
 		free(winmm->ppwfx[i]);
 	}
@@ -292,23 +295,26 @@ static UINT audin_winmm_close(IAudinDevice* device)
 	if (!winmm)
 		return ERROR_INVALID_PARAMETER;
 
-	SetEvent(winmm->stopEvent);
-	status = WaitForSingleObject(winmm->thread, INFINITE);
-
-	if (status == WAIT_FAILED)
+	if (winmm->thread)
 	{
-		error = GetLastError();
-		WLog_Print(winmm->log, WLOG_ERROR, "WaitForSingleObject failed with error %" PRIu32 "!",
-		           error);
-		return error;
-	}
+		(void)SetEvent(winmm->stopEvent);
+		status = WaitForSingleObject(winmm->thread, INFINITE);
 
-	CloseHandle(winmm->thread);
-	CloseHandle(winmm->stopEvent);
-	winmm->thread = NULL;
-	winmm->stopEvent = NULL;
-	winmm->receive = NULL;
-	winmm->user_data = NULL;
+		if (status == WAIT_FAILED)
+		{
+			error = GetLastError();
+			WLog_Print(winmm->log, WLOG_ERROR, "WaitForSingleObject failed with error %" PRIu32 "!",
+			           error);
+			return error;
+		}
+
+		(void)CloseHandle(winmm->thread);
+		(void)CloseHandle(winmm->stopEvent);
+		winmm->thread = nullptr;
+		winmm->stopEvent = nullptr;
+	}
+	winmm->receive = nullptr;
+	winmm->user_data = nullptr;
 	return error;
 }
 
@@ -320,7 +326,6 @@ static UINT audin_winmm_close(IAudinDevice* device)
 static UINT audin_winmm_set_format(IAudinDevice* device, const AUDIO_FORMAT* format,
                                    UINT32 FramesPerPacket)
 {
-	UINT32 i;
 	AudinWinmmDevice* winmm = (AudinWinmmDevice*)device;
 
 	if (!winmm || !format)
@@ -328,7 +333,7 @@ static UINT audin_winmm_set_format(IAudinDevice* device, const AUDIO_FORMAT* for
 
 	winmm->frames_per_packet = FramesPerPacket;
 
-	for (i = 0; i < winmm->cFormats; i++)
+	for (UINT32 i = 0; i < winmm->cFormats; i++)
 	{
 		const PWAVEFORMATEX ppwfx = winmm->ppwfx[i];
 		if ((ppwfx->wFormatTag == format->wFormatTag) && (ppwfx->nChannels == format->nChannels) &&
@@ -345,7 +350,9 @@ static UINT audin_winmm_set_format(IAudinDevice* device, const AUDIO_FORMAT* for
 			if (ppwfx->nBlockAlign != 2)
 			{
 				ppwfx->nBlockAlign = 2;
+				ppwfx->nAvgBytesPerSec = ppwfx->nSamplesPerSec * ppwfx->nBlockAlign;
 			}
+
 			if (!test_format_supported(ppwfx))
 				return ERROR_INVALID_PARAMETER;
 			winmm->pwfx_cur = ppwfx;
@@ -366,6 +373,9 @@ static BOOL audin_winmm_format_supported(IAudinDevice* device, const AUDIO_FORMA
 		return FALSE;
 
 	if (format->wFormatTag != WAVE_FORMAT_PCM)
+		return FALSE;
+
+	if (format->nChannels != 1)
 		return FALSE;
 
 	pwfx = (PWAVEFORMATEX)malloc(sizeof(WAVEFORMATEX) + format->cbSize);
@@ -422,17 +432,17 @@ static UINT audin_winmm_open(IAudinDevice* device, AudinReceive receive, void* u
 	winmm->receive = receive;
 	winmm->user_data = user_data;
 
-	if (!(winmm->stopEvent = CreateEvent(NULL, TRUE, FALSE, NULL)))
+	if (!(winmm->stopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr)))
 	{
 		WLog_Print(winmm->log, WLOG_ERROR, "CreateEvent failed!");
 		return ERROR_INTERNAL_ERROR;
 	}
 
-	if (!(winmm->thread = CreateThread(NULL, 0, audin_winmm_thread_func, winmm, 0, NULL)))
+	if (!(winmm->thread = CreateThread(nullptr, 0, audin_winmm_thread_func, winmm, 0, nullptr)))
 	{
 		WLog_Print(winmm->log, WLOG_ERROR, "CreateThread failed!");
-		CloseHandle(winmm->stopEvent);
-		winmm->stopEvent = NULL;
+		(void)CloseHandle(winmm->stopEvent);
+		winmm->stopEvent = nullptr;
 		return ERROR_INTERNAL_ERROR;
 	}
 
@@ -444,20 +454,22 @@ static UINT audin_winmm_open(IAudinDevice* device, AudinReceive receive, void* u
  *
  * @return 0 on success, otherwise a Win32 error code
  */
-static UINT audin_winmm_parse_addin_args(AudinWinmmDevice* device, ADDIN_ARGV* args)
+static UINT audin_winmm_parse_addin_args(AudinWinmmDevice* device, const ADDIN_ARGV* args)
 {
 	int status;
 	DWORD flags;
-	COMMAND_LINE_ARGUMENT_A* arg;
+	const COMMAND_LINE_ARGUMENT_A* arg;
 	AudinWinmmDevice* winmm = (AudinWinmmDevice*)device;
-	COMMAND_LINE_ARGUMENT_A audin_winmm_args[] = { { "dev", COMMAND_LINE_VALUE_REQUIRED, "<device>",
-		                                             NULL, NULL, -1, NULL, "audio device name" },
-		                                           { NULL, 0, NULL, NULL, NULL, -1, NULL, NULL } };
+	COMMAND_LINE_ARGUMENT_A audin_winmm_args[] = {
+		{ "dev", COMMAND_LINE_VALUE_REQUIRED, "<device>", nullptr, nullptr, -1, nullptr,
+		  "audio device name" },
+		{ nullptr, 0, nullptr, nullptr, nullptr, -1, nullptr, nullptr }
+	};
 
 	flags =
 	    COMMAND_LINE_SIGIL_NONE | COMMAND_LINE_SEPARATOR_COLON | COMMAND_LINE_IGN_UNKNOWN_KEYWORD;
 	status = CommandLineParseArgumentsA(args->argc, args->argv, audin_winmm_args, flags, winmm,
-	                                    NULL, NULL);
+	                                    nullptr, nullptr);
 	arg = audin_winmm_args;
 
 	do
@@ -476,25 +488,20 @@ static UINT audin_winmm_parse_addin_args(AudinWinmmDevice* device, ADDIN_ARGV* a
 			}
 		}
 		CommandLineSwitchEnd(arg)
-	} while ((arg = CommandLineFindNextArgumentA(arg)) != NULL);
+	} while ((arg = CommandLineFindNextArgumentA(arg)) != nullptr);
 
 	return CHANNEL_RC_OK;
 }
-
-#ifdef BUILTIN_CHANNELS
-#define freerdp_audin_client_subsystem_entry winmm_freerdp_audin_client_subsystem_entry
-#else
-#define freerdp_audin_client_subsystem_entry FREERDP_API freerdp_audin_client_subsystem_entry
-#endif
 
 /**
  * Function description
  *
  * @return 0 on success, otherwise a Win32 error code
  */
-UINT freerdp_audin_client_subsystem_entry(PFREERDP_AUDIN_DEVICE_ENTRY_POINTS pEntryPoints)
+FREERDP_ENTRY_POINT(UINT VCAPITYPE winmm_freerdp_audin_client_subsystem_entry(
+    PFREERDP_AUDIN_DEVICE_ENTRY_POINTS pEntryPoints))
 {
-	ADDIN_ARGV* args;
+	const ADDIN_ARGV* args;
 	AudinWinmmDevice* winmm;
 	UINT error;
 

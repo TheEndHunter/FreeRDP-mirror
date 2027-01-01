@@ -14,7 +14,7 @@
 #pragma mark Internal state
 
 // Represents the underlying state of a TWSession RDP connection.
-typedef enum _TSXConnectionState
+typedef enum
 {
 	TSXConnectionClosed =
 	    0, // Session either hasn't begun connecting, or its connection has finished disconnecting.
@@ -32,21 +32,23 @@ typedef enum _TSXConnectionState
 
 // Represents the type of screen resolution the user has selected. Most are dynamic sizes, meaning
 // that the actual session dimensions are calculated when connecting.
-typedef enum _TSXScreenOptions
+typedef enum
 {
-	TSXScreenOptionFixed = 0,     // A static resolution, like 1024x768
-	TSXScreenOptionFitScreen = 1, // Upon connection, fit the session to the entire screen size
-	TSXScreenOptionCustom = 2,    // Like fixed just specified by the user
+	TSXScreenOptionFixed = 0,       // A static resolution, like 1024x768
+	TSXScreenOptionFitScreen = 1,   // Upon connection, fit the session to the entire screen size
+	TSXScreenOptionCustom = 2,      // Like fixed just specified by the user
+	TSXScreenOptionFitScreen75 = 3, // Like fit screen, but at 75% of the screen's pixel size
+	TSXScreenOptionFitScreen50 = 4, // Like fit screen, but at 50% of the screen's pixel size
 } TSXScreenOptions;
 
-typedef enum _TSXAudioPlaybackOptions
+typedef enum
 {
 	TSXAudioPlaybackLocal = 0,
 	TSXAudioPlaybackServer = 1,
 	TSXAudioPlaybackSilent = 2
 } TSXAudioPlaybackOptions;
 
-typedef enum _TSXProtocolSecurityOptions
+typedef enum
 {
 	TSXProtocolSecurityAutomatic = 0,
 	TSXProtocolSecurityRDP = 1,

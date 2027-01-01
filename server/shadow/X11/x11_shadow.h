@@ -56,6 +56,7 @@ struct x11_shadow_subsystem
 	rdpShadowSubsystem common;
 
 	HANDLE thread;
+	HANDLE stopEvent;
 
 	UINT32 bpp;
 	int xfds;
@@ -79,12 +80,14 @@ struct x11_shadow_subsystem
 	Pixmap fb_pixmap;
 	Window root_window;
 	XShmSegmentInfo fb_shm_info;
+	BOOL fb_shm_attached;
+	BOOL fb_shm_removed;
 
 	UINT32 cursorHotX;
 	UINT32 cursorHotY;
 	UINT32 cursorWidth;
 	UINT32 cursorHeight;
-	UINT32 cursorId;
+	UINT64 cursorId;
 	BYTE* cursorPixels;
 	UINT32 cursorMaxWidth;
 	UINT32 cursorMaxHeight;
@@ -100,6 +103,8 @@ struct x11_shadow_subsystem
 #ifdef WITH_XFIXES
 	int xfixes_cursor_notify_event;
 #endif
+	UINT32 format;
+	WCHAR surrogate;
 };
 
 #ifdef __cplusplus

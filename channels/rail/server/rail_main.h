@@ -22,6 +22,7 @@
 
 #include <freerdp/rail.h>
 #include <freerdp/server/rail.h>
+#include <freerdp/utils/channel_pdu_tracker.h>
 
 #include <winpr/crt.h>
 #include <winpr/wlog.h>
@@ -29,16 +30,21 @@
 
 #include "../rail_common.h"
 
-struct _rail_server_private
+struct s_rail_server_private
 {
 	HANDLE thread;
 	HANDLE stopEvent;
 	HANDLE channelEvent;
 	void* rail_channel;
 
-	wStream* input_stream;
-
 	DWORD channelFlags;
+	ChannelPduTracker* channelPduTracker;
 };
+
+#if defined(BUILD_TESTING_INTERNAL)
+WINPR_ATTR_NODISCARD
+FREERDP_LOCAL UINT rail_server_handle_message_completed(RailServerContext* context, wStream* s,
+                                                        UINT16 orderType, UINT16 orderLength);
+#endif
 
 #endif /* FREERDP_CHANNEL_RAIL_SERVER_MAIN_H */

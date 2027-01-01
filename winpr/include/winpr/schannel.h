@@ -42,19 +42,19 @@
 #define SECPKG_ATTR_CIPHER_STRENGTHS 87
 #define SECPKG_ATTR_SUPPORTED_PROTOCOLS 88
 
-typedef struct _SecPkgCred_SupportedAlgs
+typedef struct
 {
 	DWORD cSupportedAlgs;
 	ALG_ID* palgSupportedAlgs;
 } SecPkgCred_SupportedAlgs, *PSecPkgCred_SupportedAlgs;
 
-typedef struct _SecPkgCred_CipherStrengths
+typedef struct
 {
 	DWORD dwMinimumCipherStrength;
 	DWORD dwMaximumCipherStrength;
 } SecPkgCred_CipherStrengths, *PSecPkgCred_CipherStrengths;
 
-typedef struct _SecPkgCred_SupportedProtocols
+typedef struct
 {
 	DWORD grbitProtocol;
 } SecPkgCred_SupportedProtocols, *PSecPkgCred_SupportedProtocols;
@@ -84,17 +84,12 @@ enum eTlsHashAlgorithm
 #define SCH_CRED_V3 0x00000003
 #define SCHANNEL_CRED_VERSION 0x00000004
 
-struct _HMAPPER;
-
-typedef struct _SCHANNEL_CRED
+typedef struct
 {
 	DWORD dwVersion;
 	DWORD cCreds;
 	PCCERT_CONTEXT* paCred;
 	HCERTSTORE hRootStore;
-
-	DWORD cMappers;
-	struct _HMAPPER** aphMappers;
 
 	DWORD cSupportedAlgs;
 	ALG_ID* palgSupportedAlgs;
@@ -115,7 +110,7 @@ typedef struct _SCHANNEL_CRED
 #define SCH_CRED_MAX_SUPPORTED_ALGS 256
 #define SCH_CRED_MAX_SUPPORTED_CERTS 100
 
-typedef struct _SCHANNEL_CERT_HASH
+typedef struct
 {
 	DWORD dwLength;
 	DWORD dwFlags;
@@ -123,7 +118,7 @@ typedef struct _SCHANNEL_CERT_HASH
 	BYTE ShaHash[20];
 } SCHANNEL_CERT_HASH, *PSCHANNEL_CERT_HASH;
 
-typedef struct _SCHANNEL_CERT_HASH_STORE
+typedef struct
 {
 	DWORD dwLength;
 	DWORD dwFlags;
@@ -166,7 +161,7 @@ typedef struct _SCHANNEL_CERT_HASH_STORE
 #define SCHANNEL_ALERT 2
 #define SCHANNEL_SESSION 3
 
-typedef struct _SCHANNEL_ALERT_TOKEN
+typedef struct
 {
 	DWORD dwTokenType;
 	DWORD dwAlertType;
@@ -204,13 +199,13 @@ typedef struct _SCHANNEL_ALERT_TOKEN
 #define SSL_SESSION_ENABLE_RECONNECTS 1
 #define SSL_SESSION_DISABLE_RECONNECTS 2
 
-typedef struct _SCHANNEL_SESSION_TOKEN
+typedef struct
 {
 	DWORD dwTokenType;
 	DWORD dwFlags;
 } SCHANNEL_SESSION_TOKEN;
 
-typedef struct _SCHANNEL_CLIENT_SIGNATURE
+typedef struct
 {
 	DWORD cbLength;
 	ALG_ID aiHash;
@@ -285,5 +280,36 @@ typedef struct _SCHANNEL_CLIENT_SIGNATURE
 #define SP_PROT_X_SERVERS (SP_PROT_SERVERS | SP_PROT_TLS1_X_SERVER | SP_PROT_DTLS1_X_SERVER)
 
 #endif
+
+/* SCH_CREDENTIALS (schannel version 5), per [MS-SCHANNEL]. The Windows SDK only
+ * exposes it when SCHANNEL_USE_BLACKLISTS is defined, which also pulls in
+ * TLS_PARAMETERS and its UNICODE_STRING dependency. Provide a layout-compatible
+ * definition otherwise, so consumers get the type uniformly across platforms.
+ * The two Windows-only pointer members (the credential mapper list and the TLS
+ * parameters) are kept as opaque void* here. */
+#if !defined(SCHANNEL_USE_BLACKLISTS)
+
+#ifndef SCH_CREDENTIALS_VERSION
+#define SCH_CREDENTIALS_VERSION 0x00000005
+#endif
+
+typedef struct
+{
+	DWORD dwVersion;
+	DWORD dwCredFormat;
+	DWORD cCreds;
+	PCCERT_CONTEXT* paCred;
+	HCERTSTORE hRootStore;
+
+	DWORD cMappers;
+	void* aphMappers;
+
+	DWORD dwSessionLifespan;
+	DWORD dwFlags;
+	DWORD cTlsParameters;
+	void* pTlsParameters;
+} SCH_CREDENTIALS, *PSCH_CREDENTIALS;
+
+#endif /* !SCHANNEL_USE_BLACKLISTS */
 
 #endif /* WINPR_SSPI_SCHANNEL_H */

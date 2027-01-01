@@ -17,13 +17,22 @@
  * limitations under the License.
  */
 
-#ifdef HAVE_CONFIG_H
-#include "config.h"
-#endif
+#include <winpr/config.h>
 
 #include <winpr/crt.h>
+#include <winpr/assert.h>
 
 #include <winpr/collections.h>
+
+struct s_wObjectPool
+{
+	size_t size;
+	size_t capacity;
+	void** array;
+	CRITICAL_SECTION lock;
+	wObject object;
+	BOOL synchronized;
+};
 
 /**
  * C Object Pool similar to C# BufferManager Class:
@@ -34,16 +43,29 @@
  * Methods
  */
 
+static void ObjectPool_Lock(wObjectPool* pool)
+{
+	WINPR_ASSERT(pool);
+	if (pool->synchronized)
+		EnterCriticalSection(&pool->lock);
+}
+
+static void ObjectPool_Unlock(wObjectPool* pool)
+{
+	WINPR_ASSERT(pool);
+	if (pool->synchronized)
+		LeaveCriticalSection(&pool->lock);
+}
+
 /**
  * Gets an object from the pool.
  */
 
 void* ObjectPool_Take(wObjectPool* pool)
 {
-	void* obj = NULL;
+	void* obj = nullptr;
 
-	if (pool->synchronized)
-		EnterCriticalSection(&pool->lock);
+	ObjectPool_Lock(pool);
 
 	if (pool->size > 0)
 		obj = pool->array[--(pool->size)];
@@ -51,16 +73,35 @@ void* ObjectPool_Take(wObjectPool* pool)
 	if (!obj)
 	{
 		if (pool->object.fnObjectNew)
-			obj = pool->object.fnObjectNew(NULL);
+			obj = pool->object.fnObjectNew(nullptr);
 	}
 
 	if (pool->object.fnObjectInit)
 		pool->object.fnObjectInit(obj);
 
-	if (pool->synchronized)
-		LeaveCriticalSection(&pool->lock);
+	ObjectPool_Unlock(pool);
 
 	return obj;
+}
+
+static BOOL ObjectPool_EnsureCapacity(wObjectPool* pool, size_t add)
+{
+	WINPR_ASSERT(pool->size < SIZE_MAX - add);
+
+	const size_t blocksize = 128ull;
+	const size_t required = pool->size + add;
+	if (required >= pool->capacity)
+	{
+		const size_t new_cap = required + blocksize - required % blocksize;
+
+		void** new_arr = (void**)realloc((void*)pool->array, sizeof(void*) * new_cap);
+		if (!new_arr)
+			return FALSE;
+
+		pool->array = new_arr;
+		pool->capacity = new_cap;
+	}
+	return TRUE;
 }
 
 /**
@@ -69,22 +110,10 @@ void* ObjectPool_Take(wObjectPool* pool)
 
 void ObjectPool_Return(wObjectPool* pool, void* obj)
 {
-	if (pool->synchronized)
-		EnterCriticalSection(&pool->lock);
+	ObjectPool_Lock(pool);
 
-	if ((pool->size + 1) >= pool->capacity)
-	{
-		size_t new_cap;
-		void** new_arr;
-
-		new_cap = pool->capacity * 2;
-		new_arr = (void**)realloc(pool->array, sizeof(void*) * new_cap);
-		if (!new_arr)
-			goto out;
-
-		pool->array = new_arr;
-		pool->capacity = new_cap;
-	}
+	if (!ObjectPool_EnsureCapacity(pool, 1))
+		goto out;
 
 	pool->array[(pool->size)++] = obj;
 
@@ -92,8 +121,13 @@ void ObjectPool_Return(wObjectPool* pool, void* obj)
 		pool->object.fnObjectUninit(obj);
 
 out:
-	if (pool->synchronized)
-		LeaveCriticalSection(&pool->lock);
+	ObjectPool_Unlock(pool);
+}
+
+wObject* ObjectPool_Object(wObjectPool* pool)
+{
+	WINPR_ASSERT(pool);
+	return &pool->object;
 }
 
 /**
@@ -102,8 +136,7 @@ out:
 
 void ObjectPool_Clear(wObjectPool* pool)
 {
-	if (pool->synchronized)
-		EnterCriticalSection(&pool->lock);
+	ObjectPool_Lock(pool);
 
 	while (pool->size > 0)
 	{
@@ -113,8 +146,7 @@ void ObjectPool_Clear(wObjectPool* pool)
 			pool->object.fnObjectFree(pool->array[pool->size]);
 	}
 
-	if (pool->synchronized)
-		LeaveCriticalSection(&pool->lock);
+	ObjectPool_Unlock(pool);
 }
 
 /**
@@ -123,40 +155,40 @@ void ObjectPool_Clear(wObjectPool* pool)
 
 wObjectPool* ObjectPool_New(BOOL synchronized)
 {
-	wObjectPool* pool = NULL;
+	wObjectPool* pool = (wObjectPool*)calloc(1, sizeof(wObjectPool));
 
-	pool = (wObjectPool*)calloc(1, sizeof(wObjectPool));
+	if (!pool)
+		goto fail;
 
-	if (pool)
+	pool->synchronized = synchronized;
+
+	if (pool->synchronized)
 	{
-		pool->capacity = 32;
-		pool->size = 0;
-		pool->array = (void**)calloc(pool->capacity, sizeof(void*));
-		if (!pool->array)
-		{
-			free(pool);
-			return NULL;
-		}
-		pool->synchronized = synchronized;
-
-		if (pool->synchronized)
-			InitializeCriticalSectionAndSpinCount(&pool->lock, 4000);
+		if (!InitializeCriticalSectionAndSpinCount(&pool->lock, 4000))
+			goto fail;
 	}
 
+	if (!ObjectPool_EnsureCapacity(pool, 32))
+		goto fail;
+
 	return pool;
+
+fail:
+	ObjectPool_Free(pool);
+	return nullptr;
 }
 
 void ObjectPool_Free(wObjectPool* pool)
 {
-	if (pool)
-	{
-		ObjectPool_Clear(pool);
+	if (!pool)
+		return;
 
-		if (pool->synchronized)
-			DeleteCriticalSection(&pool->lock);
+	ObjectPool_Clear(pool);
 
-		free(pool->array);
+	if (pool->synchronized)
+		DeleteCriticalSection(&pool->lock);
 
-		free(pool);
-	}
+	free((void*)pool->array);
+
+	free(pool);
 }

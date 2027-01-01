@@ -13,6 +13,10 @@
 
 @class RDPKeyboard;
 
+// auto repeat timing of a held key
+extern const NSTimeInterval RDPKeyRepeatDelay;
+extern const NSTimeInterval RDPKeyRepeatInterval;
+
 @protocol RDPKeyboardDelegate <NSObject>
 @optional
 - (void)modifiersChangedForKeyboard:(RDPKeyboard *)keyboard;
@@ -24,8 +28,7 @@
 	RDPSession *_session;
 
 	int _virtual_key_map[256];
-	int _unicode_map[256];
-	NSDictionary *_special_keys;
+	BOOL _virtual_key_shift_map[256];
 
 	NSObject<RDPKeyboardDelegate> *_delegate;
 
@@ -33,6 +36,7 @@
 	BOOL _alt_pressed;
 	BOOL _shift_pressed;
 	BOOL _win_pressed;
+	BOOL _altgr_pressed;
 }
 
 @property(assign) id<RDPKeyboardDelegate> delegate;
@@ -40,6 +44,7 @@
 @property(readonly) BOOL altPressed;
 @property(readonly) BOOL shiftPressed;
 @property(readonly) BOOL winPressed;
+@property(readonly) BOOL altGrPressed;
 
 // returns a keyboard instance
 + (RDPKeyboard *)getSharedRDPKeyboard;
@@ -51,10 +56,17 @@
 - (void)reset;
 
 // sends the given unicode character to the server
-- (void)sendUnicode:(int)character;
+- (void)sendUnicode:(NSInteger)character;
 
-// send a key stroke event using the given virtual key code
-- (void)sendVirtualKeyCode:(int)keyCode;
+// send a key stroke event using the given virtual key code, then release any modifier
+// keys that were toggled on (they apply to a single key stroke)
+- (void)sendVirtualKeyCode:(NSInteger)keyCode;
+
+// send a single key down or up event for the given virtual key code
+- (void)sendVirtualKey:(NSInteger)vKey up:(BOOL)up;
+
+// same, repeat marks an auto repeated key down of a key that is already down
+- (void)sendVirtualKey:(NSInteger)vKey up:(BOOL)up repeat:(BOOL)repeat;
 
 // toggle ctrl key, returns true if pressed, otherwise false
 - (void)toggleCtrlKey;
@@ -68,9 +80,14 @@
 // toggle windows key, returns true if pressed, otherwise false
 - (void)toggleWinKey;
 
+// toggle alt gr (right alt) key
+- (void)toggleAltGrKey;
+
 // send key strokes
 - (void)sendEnterKeyStroke;
 - (void)sendEscapeKeyStroke;
 - (void)sendBackspaceKeyStroke;
+- (void)sendDeleteKeyStroke;
+- (void)sendTabKeyStroke;
 
 @end

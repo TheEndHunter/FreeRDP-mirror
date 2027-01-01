@@ -17,14 +17,27 @@
  * limitations under the License.
  */
 
-#ifdef HAVE_CONFIG_H
-#include "config.h"
-#endif
+#include <winpr/config.h>
 
 #include <winpr/crt.h>
 #include <winpr/sysinfo.h>
+#include <winpr/assert.h>
 
 #include <winpr/collections.h>
+
+struct s_wMessageQueue
+{
+	size_t head;
+	size_t tail;
+	size_t size;
+	size_t capacity;
+	BOOL closed;
+	wMessage* array;
+	CRITICAL_SECTION lock;
+	HANDLE event;
+
+	wObject object;
+};
 
 /**
  * Message Queue inspired from Windows:
@@ -35,12 +48,19 @@
  * Properties
  */
 
+wObject* MessageQueue_Object(wMessageQueue* queue)
+{
+	WINPR_ASSERT(queue);
+	return &queue->object;
+}
+
 /**
  * Gets an event which is set when the queue is non-empty
  */
 
 HANDLE MessageQueue_Event(wMessageQueue* queue)
 {
+	WINPR_ASSERT(queue);
 	return queue->event;
 }
 
@@ -48,9 +68,22 @@ HANDLE MessageQueue_Event(wMessageQueue* queue)
  * Gets the queue size
  */
 
-int MessageQueue_Size(wMessageQueue* queue)
+size_t MessageQueue_Size(wMessageQueue* queue)
 {
-	return queue->size;
+	WINPR_ASSERT(queue);
+	EnterCriticalSection(&queue->lock);
+	const size_t ret = queue->size;
+	LeaveCriticalSection(&queue->lock);
+	return ret;
+}
+
+size_t MessageQueue_Capacity(wMessageQueue* queue)
+{
+	WINPR_ASSERT(queue);
+	EnterCriticalSection(&queue->lock);
+	const size_t ret = queue->capacity;
+	LeaveCriticalSection(&queue->lock);
+	return ret;
 }
 
 /**
@@ -61,54 +94,104 @@ BOOL MessageQueue_Wait(wMessageQueue* queue)
 {
 	BOOL status = FALSE;
 
+	WINPR_ASSERT(queue);
 	if (WaitForSingleObject(queue->event, INFINITE) == WAIT_OBJECT_0)
 		status = TRUE;
 
 	return status;
 }
 
-BOOL MessageQueue_Dispatch(wMessageQueue* queue, wMessage* message)
+static BOOL MessageQueue_EnsureCapacity(wMessageQueue* queue, size_t count)
 {
-	BOOL ret = FALSE;
-	if (!queue || !message)
+	BOOL res = TRUE;
+	const size_t increment = 128;
+	WINPR_ASSERT(queue);
+
+	const size_t required = queue->size + count;
+	// check for overflow
+	if ((required < queue->size) || (required < count) ||
+	    (required > (SIZE_MAX - increment) / sizeof(wMessage)))
 		return FALSE;
 
-	EnterCriticalSection(&queue->lock);
-
-	if (queue->size == queue->capacity)
+	if (required > queue->capacity)
 	{
-		int old_capacity;
-		int new_capacity;
-		wMessage* new_arr;
+		const size_t old_capacity = queue->capacity;
+		const size_t new_capacity = required + increment;
 
-		old_capacity = queue->capacity;
-		new_capacity = queue->capacity * 2;
-
-		new_arr = (wMessage*)realloc(queue->array, sizeof(wMessage) * new_capacity);
+		wMessage* new_arr = (wMessage*)realloc(queue->array, sizeof(wMessage) * new_capacity);
 		if (!new_arr)
-			goto out;
+			return FALSE;
 		queue->array = new_arr;
 		queue->capacity = new_capacity;
 		ZeroMemory(&(queue->array[old_capacity]), (new_capacity - old_capacity) * sizeof(wMessage));
 
-		/* rearrange wrapped entries */
+		/* rearrange wrapped entries:
+		 * fill up the newly available space and move tail
+		 * back by the amount of elements that have been moved to the newly
+		 * allocated space.
+		 */
 		if (queue->tail <= queue->head)
 		{
-			CopyMemory(&(queue->array[old_capacity]), queue->array, queue->tail * sizeof(wMessage));
-			queue->tail += old_capacity;
+			size_t tocopy = queue->tail;
+			size_t slots = new_capacity - old_capacity;
+			const size_t batch = (tocopy < slots) ? tocopy : slots;
+			CopyMemory(&(queue->array[old_capacity]), queue->array, batch * sizeof(wMessage));
+
+			/* Tail is decremented. if the whole thing is appended
+			 * just move the existing tail by old_capacity */
+			if (tocopy < slots)
+			{
+				ZeroMemory(queue->array, batch * sizeof(wMessage));
+				queue->tail += old_capacity;
+			}
+			else
+			{
+				const size_t remain = queue->tail - batch;
+				const size_t movesize = remain * sizeof(wMessage);
+				res = memmove_s(queue->array, queue->tail * sizeof(wMessage), &queue->array[batch],
+				                movesize) >= 0;
+
+				const size_t zerooffset = remain;
+				const size_t zerosize = (queue->tail - remain) * sizeof(wMessage);
+				ZeroMemory(&queue->array[zerooffset], zerosize);
+				queue->tail -= batch;
+			}
 		}
 	}
 
-	CopyMemory(&(queue->array[queue->tail]), message, sizeof(wMessage));
+	return res;
+}
 
-	message = &(queue->array[queue->tail]);
-	message->time = GetTickCount64();
+BOOL MessageQueue_Dispatch(wMessageQueue* queue, const wMessage* message)
+{
+	wMessage* dst = nullptr;
+	BOOL ret = FALSE;
+	WINPR_ASSERT(queue);
+
+	if (!message)
+		return FALSE;
+
+	WINPR_ASSERT(queue);
+	EnterCriticalSection(&queue->lock);
+
+	if (queue->closed)
+		goto out;
+
+	if (!MessageQueue_EnsureCapacity(queue, 1))
+		goto out;
+
+	dst = &(queue->array[queue->tail]);
+	*dst = *message;
+	dst->time = GetTickCount64();
 
 	queue->tail = (queue->tail + 1) % queue->capacity;
 	queue->size++;
 
 	if (queue->size > 0)
-		SetEvent(queue->event);
+		(void)SetEvent(queue->event);
+
+	if (message->id == WMQ_QUIT)
+		queue->closed = TRUE;
 
 	ret = TRUE;
 out:
@@ -118,20 +201,20 @@ out:
 
 BOOL MessageQueue_Post(wMessageQueue* queue, void* context, UINT32 type, void* wParam, void* lParam)
 {
-	wMessage message;
+	wMessage message = WINPR_C_ARRAY_INIT;
 
 	message.context = context;
 	message.id = type;
 	message.wParam = wParam;
 	message.lParam = lParam;
-	message.Free = NULL;
+	message.Free = nullptr;
 
 	return MessageQueue_Dispatch(queue, &message);
 }
 
 BOOL MessageQueue_PostQuit(wMessageQueue* queue, int nExitCode)
 {
-	return MessageQueue_Post(queue, NULL, WMQ_QUIT, (void*)(size_t)nExitCode, NULL);
+	return MessageQueue_Post(queue, nullptr, WMQ_QUIT, (void*)(size_t)nExitCode, nullptr);
 }
 
 int MessageQueue_Get(wMessageQueue* queue, wMessage* message)
@@ -151,7 +234,7 @@ int MessageQueue_Get(wMessageQueue* queue, wMessage* message)
 		queue->size--;
 
 		if (queue->size < 1)
-			ResetEvent(queue->event);
+			(void)ResetEvent(queue->event);
 
 		status = (message->id != WMQ_QUIT) ? 1 : 0;
 	}
@@ -165,6 +248,7 @@ int MessageQueue_Peek(wMessageQueue* queue, wMessage* message, BOOL remove)
 {
 	int status = 0;
 
+	WINPR_ASSERT(queue);
 	EnterCriticalSection(&queue->lock);
 
 	if (queue->size > 0)
@@ -179,7 +263,10 @@ int MessageQueue_Peek(wMessageQueue* queue, wMessage* message, BOOL remove)
 			queue->size--;
 
 			if (queue->size < 1)
-				ResetEvent(queue->event);
+			{
+				if (!ResetEvent(queue->event))
+					status = -1;
+			}
 		}
 	}
 
@@ -194,36 +281,33 @@ int MessageQueue_Peek(wMessageQueue* queue, wMessage* message, BOOL remove)
 
 wMessageQueue* MessageQueue_New(const wObject* callback)
 {
-	wMessageQueue* queue = NULL;
+	wMessageQueue* queue = nullptr;
 
 	queue = (wMessageQueue*)calloc(1, sizeof(wMessageQueue));
 	if (!queue)
-		return NULL;
-
-	queue->capacity = 32;
-	queue->array = (wMessage*)calloc(queue->capacity, sizeof(wMessage));
-	if (!queue->array)
-		goto error_array;
+		return nullptr;
 
 	if (!InitializeCriticalSectionAndSpinCount(&queue->lock, 4000))
-		goto error_spinlock;
+		goto fail;
 
-	queue->event = CreateEvent(NULL, TRUE, FALSE, NULL);
+	if (!MessageQueue_EnsureCapacity(queue, 32))
+		goto fail;
+
+	queue->event = CreateEvent(nullptr, TRUE, FALSE, nullptr);
 	if (!queue->event)
-		goto error_event;
+		goto fail;
 
 	if (callback)
 		queue->object = *callback;
 
 	return queue;
 
-error_event:
-	DeleteCriticalSection(&queue->lock);
-error_spinlock:
-	free(queue->array);
-error_array:
-	free(queue);
-	return NULL;
+fail:
+	WINPR_PRAGMA_DIAG_PUSH
+	WINPR_PRAGMA_DIAG_IGNORED_MISMATCHED_DEALLOC
+	MessageQueue_Free(queue);
+	WINPR_PRAGMA_DIAG_POP
+	return nullptr;
 }
 
 void MessageQueue_Free(wMessageQueue* queue)
@@ -231,9 +315,10 @@ void MessageQueue_Free(wMessageQueue* queue)
 	if (!queue)
 		return;
 
-	MessageQueue_Clear(queue);
+	if (queue->event)
+		MessageQueue_Clear(queue);
 
-	CloseHandle(queue->event);
+	(void)CloseHandle(queue->event);
 	DeleteCriticalSection(&queue->lock);
 
 	free(queue->array);
@@ -243,6 +328,9 @@ void MessageQueue_Free(wMessageQueue* queue)
 int MessageQueue_Clear(wMessageQueue* queue)
 {
 	int status = 0;
+
+	WINPR_ASSERT(queue);
+	WINPR_ASSERT(queue->event);
 
 	EnterCriticalSection(&queue->lock);
 
@@ -261,7 +349,9 @@ int MessageQueue_Clear(wMessageQueue* queue)
 		queue->head = (queue->head + 1) % queue->capacity;
 		queue->size--;
 	}
-	ResetEvent(queue->event);
+	if (!ResetEvent(queue->event))
+		status = -1;
+	queue->closed = FALSE;
 
 	LeaveCriticalSection(&queue->lock);
 

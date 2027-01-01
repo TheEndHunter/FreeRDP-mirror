@@ -19,9 +19,7 @@
  * limitations under the License.
  */
 
-#ifdef HAVE_CONFIG_H
-#include "config.h"
-#endif
+#include <winpr/config.h>
 
 #include <winpr/synch.h>
 #include <winpr/interlocked.h>
@@ -31,20 +29,23 @@
 
 #if (!defined(_WIN32)) || (defined(_WIN32) && (_WIN32_WINNT < 0x0600))
 
-BOOL winpr_InitOnceBeginInitialize(LPINIT_ONCE lpInitOnce, DWORD dwFlags, PBOOL fPending,
-                                   LPVOID* lpContext)
+BOOL winpr_InitOnceBeginInitialize(WINPR_ATTR_UNUSED LPINIT_ONCE lpInitOnce,
+                                   WINPR_ATTR_UNUSED DWORD dwFlags,
+                                   WINPR_ATTR_UNUSED PBOOL fPending,
+                                   WINPR_ATTR_UNUSED LPVOID* lpContext)
 {
 	WLog_ERR(TAG, "not implemented");
 	return FALSE;
 }
 
-BOOL winpr_InitOnceComplete(LPINIT_ONCE lpInitOnce, DWORD dwFlags, LPVOID lpContext)
+BOOL winpr_InitOnceComplete(WINPR_ATTR_UNUSED LPINIT_ONCE lpInitOnce,
+                            WINPR_ATTR_UNUSED DWORD dwFlags, WINPR_ATTR_UNUSED LPVOID lpContext)
 {
 	WLog_ERR(TAG, "not implemented");
 	return FALSE;
 }
 
-VOID winpr_InitOnceInitialize(PINIT_ONCE InitOnce)
+VOID winpr_InitOnceInitialize(WINPR_ATTR_UNUSED PINIT_ONCE InitOnce)
 {
 	WLog_ERR(TAG, "not implemented");
 }
@@ -54,7 +55,15 @@ BOOL winpr_InitOnceExecuteOnce(PINIT_ONCE InitOnce, PINIT_ONCE_FN InitFn, PVOID 
 {
 	for (;;)
 	{
-		switch ((ULONG_PTR)InitOnce->Ptr & 3)
+		/* atomic read (full barrier), pairs with the atomic stores below, so a thread that sees the
+		 * completed state also sees everything InitFn wrote */
+		union
+		{
+			void* pv;
+			ULONG_PTR up;
+		} cnv;
+		cnv.pv = InterlockedCompareExchangePointer(&InitOnce->Ptr, nullptr, nullptr);
+		switch (cnv.up & 3u)
 		{
 			case 2:
 				/* already completed successfully */
@@ -74,12 +83,15 @@ BOOL winpr_InitOnceExecuteOnce(PINIT_ONCE InitOnce, PINIT_ONCE_FN InitFn, PVOID 
 				if (InitFn(InitOnce, Parameter, Context))
 				{
 					/* success */
-					InitOnce->Ptr = (PVOID)2;
-					return TRUE;
+					void* ptr =
+					    InterlockedCompareExchangePointer(&InitOnce->Ptr, (PVOID)2, (PVOID)1);
+					return ptr == (PVOID)1;
 				}
 
 				/* the init function returned an error,  reset the status */
-				InitOnce->Ptr = (PVOID)0;
+				void* ptr = InterlockedCompareExchangePointer(&InitOnce->Ptr, (PVOID)0, (PVOID)1);
+				if (ptr != (PVOID)1)
+					WLog_ERR(TAG, "unexpected return %p, expected %p", ptr, (PVOID)1);
 				return FALSE;
 
 			case 1:

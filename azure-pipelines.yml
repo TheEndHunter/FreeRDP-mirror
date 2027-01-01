@@ -2,13 +2,13 @@
 
   trigger:
     - working
-    
+
   pool:
     vmImage: 'ubuntu-latest'
-    
+
   steps:
     - checkout: self
-  
+
     - script: sudo apt-get update && sudo apt-get install --no-install-recommends -y
               build-essential
               cmake
@@ -32,7 +32,7 @@
               libsystemd-dev
               libtool
               libudev-dev
-              libudev-dev
+              libicu-dev
               libusb-1.0-0-dev
               libva-dev
               libwayland-dev
@@ -62,26 +62,31 @@
               squashfs-tools
               uuid-dev
               wayland-protocols
-              wget 
+              wget
       displayName: 'Install Dependencies'
-    
+
     - script: cmake -G Ninja
             -B build
-            -DCMAKE_INSTALL_PREFIX=/usr/local 
-            -DCMAKE_INSTALL_LIBDIR=/usr/local/lib 
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo 
-            -DWITH_SERVER=ON 
-            -DWITH_CHANNEL_GFXREDIR=ON 
-            -DWITH_CHANNEL_RDPAPPLIST=ON 
-            -DWITH_CLIENT=OFF 
-            -DWITH_CLIENT_COMMON=OFF 
-            -DWITH_CLIENT_CHANNELS=OFF 
-            -DWITH_CLIENT_INTERFACE=OFF 
-            -DWITH_PROXY=OFF 
-            -DWITH_SHADOW=OFF 
-            -DWITH_SAMPLE=OFF 
+            -DCMAKE_INSTALL_PREFIX=/usr/local
+            -DCMAKE_INSTALL_LIBDIR=/usr/local/lib
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo
+            -DWITH_SERVER=ON
+            -DWITH_SERVER_CHANNELS=ON
+            -DCHANNEL_GFXREDIR=ON
+            -DWITH_FFMPEG=OFF
+            -DWITH_DSP_FFMPEG=OFF
+            -DWITH_VIDEO_FFMPEG=OFF
+            -DWITH_SWSCALE=OFF
+            -DWITH_MANPAGES=OFF
+            -DWITH_KRB5=OFF
+            -DWITH_CLIENT=OFF
+            -DWITH_CLIENT_COMMON=OFF
+            -DWITH_CLIENT_CHANNELS=OFF
+            -DWITH_CLIENT_INTERFACE=OFF
+            -DWITH_PROXY=OFF
+            -DWITH_SHADOW=OFF
+            -DWITH_SAMPLE=OFF
       displayName: 'CMake (Ninja)'
-    
+
     - script: ninja -C build -j8
       displayName: 'Ninja build'
-    

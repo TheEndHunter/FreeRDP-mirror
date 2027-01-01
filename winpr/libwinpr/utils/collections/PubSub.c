@@ -17,25 +17,43 @@
  * limitations under the License.
  */
 
-#ifdef HAVE_CONFIG_H
-#include "config.h"
-#endif
+#include <winpr/config.h>
 
 #include <winpr/crt.h>
 
 #include <winpr/collections.h>
+
+#include "../log.h"
+#define TAG WINPR_TAG("pubsub")
 
 /**
  * Events (C# Programming Guide)
  * http://msdn.microsoft.com/en-us/library/awbftdfh.aspx
  */
 
+typedef struct
+{
+	pEventInvoker Invokers[MAX_EVENT_HANDLERS];
+} wEventInvokers;
+
+struct s_wPubSub
+{
+	CRITICAL_SECTION lock;
+	BOOL synchronized;
+
+	size_t size;
+	size_t count;
+	wEventType* events;
+	wEventInvokers* invokers;
+};
+
 /**
  * Properties
  */
 
-wEventType* PubSub_GetEventTypes(wPubSub* pubSub, int* count)
+wEventType* PubSub_GetEventTypes(wPubSub* pubSub, size_t* count)
 {
+	WINPR_ASSERT(pubSub);
 	if (count)
 		*count = pubSub->count;
 
@@ -48,107 +66,110 @@ wEventType* PubSub_GetEventTypes(wPubSub* pubSub, int* count)
 
 void PubSub_Lock(wPubSub* pubSub)
 {
-	EnterCriticalSection(&pubSub->lock);
+	WINPR_ASSERT(pubSub);
+	if (pubSub->synchronized)
+		EnterCriticalSection(&pubSub->lock);
 }
 
 void PubSub_Unlock(wPubSub* pubSub)
 {
-	LeaveCriticalSection(&pubSub->lock);
+	WINPR_ASSERT(pubSub);
+	if (pubSub->synchronized)
+		LeaveCriticalSection(&pubSub->lock);
+}
+
+static BOOL PubSub_FindEventTypeIndex(const wPubSub* pubSub, const char* EventName, size_t* pIndex)
+{
+	WINPR_ASSERT(pubSub);
+	WINPR_ASSERT(EventName);
+	WINPR_ASSERT(pIndex);
+
+	for (size_t index = 0; index < pubSub->count; index++)
+	{
+		if (strcmp(pubSub->events[index].EventName, EventName) == 0)
+		{
+			*pIndex = index;
+			return TRUE;
+		}
+	}
+
+	return FALSE;
 }
 
 wEventType* PubSub_FindEventType(wPubSub* pubSub, const char* EventName)
 {
-	int index;
-	wEventType* event = NULL;
+	size_t index = 0;
+	if (!PubSub_FindEventTypeIndex(pubSub, EventName, &index))
+		return nullptr;
 
-	for (index = 0; index < pubSub->count; index++)
-	{
-		if (strcmp(pubSub->events[index].EventName, EventName) == 0)
-		{
-			event = &(pubSub->events[index]);
-			break;
-		}
-	}
-
-	return event;
+	return &pubSub->events[index];
 }
 
-void PubSub_AddEventTypes(wPubSub* pubSub, wEventType* events, int count)
+void PubSub_AddEventTypes(wPubSub* pubSub, wEventType* events, size_t count)
 {
+	WINPR_ASSERT(pubSub);
+	WINPR_ASSERT(events || (count == 0));
+	if (count == 0)
+		return;
 	if (pubSub->synchronized)
 		PubSub_Lock(pubSub);
 
-	while (pubSub->count + count >= pubSub->size)
-	{
-		int new_size;
-		wEventType* new_event;
+	const size_t required = pubSub->count + count;
+	WINPR_ASSERT((required >= pubSub->count) && (required >= count));
 
-		new_size = pubSub->size * 2;
-		new_event = (wEventType*)realloc(pubSub->events, new_size * sizeof(wEventType));
+	if (required >= pubSub->size)
+	{
+		size_t new_size = pubSub->size;
+		do
+		{
+			WINPR_ASSERT(new_size <= SIZE_MAX - 128ull);
+			new_size += 128ull;
+		} while (new_size <= required);
+
+		wEventType* new_event = (wEventType*)realloc(pubSub->events, new_size * sizeof(wEventType));
 		if (!new_event)
-			return;
-		pubSub->size = new_size;
+			goto fail;
 		pubSub->events = new_event;
+
+		wEventInvokers* new_invokers =
+		    (wEventInvokers*)realloc(pubSub->invokers, new_size * sizeof(wEventInvokers));
+		if (!new_invokers)
+			goto fail;
+		pubSub->invokers = new_invokers;
+		pubSub->size = new_size;
 	}
 
 	CopyMemory(&pubSub->events[pubSub->count], events, count * sizeof(wEventType));
+	ZeroMemory(&pubSub->invokers[pubSub->count], count * sizeof(wEventInvokers));
 	pubSub->count += count;
 
+fail:
 	if (pubSub->synchronized)
 		PubSub_Unlock(pubSub);
 }
 
-int PubSub_Subscribe(wPubSub* pubSub, const char* EventName, pEventHandler EventHandler)
+int PubSub_SubscribeEx(wPubSub* pubSub, const char* EventName, pEventHandler EventHandler,
+                       pEventInvoker Invoker)
 {
-	wEventType* event;
 	int status = -1;
+	WINPR_ASSERT(pubSub);
+	WINPR_ASSERT(EventName);
 
 	if (pubSub->synchronized)
 		PubSub_Lock(pubSub);
 
-	event = PubSub_FindEventType(pubSub, EventName);
-
-	if (event)
+	size_t eventIndex = 0;
+	if (PubSub_FindEventTypeIndex(pubSub, EventName, &eventIndex))
 	{
-		status = 0;
+		wEventType* event = &pubSub->events[eventIndex];
+		wEventInvokers* invokers = &pubSub->invokers[eventIndex];
 
 		if (event->EventHandlerCount < MAX_EVENT_HANDLERS)
-			event->EventHandlers[event->EventHandlerCount++] = EventHandler;
-		else
-			status = -1;
-	}
-
-	if (pubSub->synchronized)
-		PubSub_Unlock(pubSub);
-
-	return status;
-}
-
-int PubSub_Unsubscribe(wPubSub* pubSub, const char* EventName, pEventHandler EventHandler)
-{
-	int index;
-	wEventType* event;
-	int status = -1;
-
-	if (pubSub->synchronized)
-		PubSub_Lock(pubSub);
-
-	event = PubSub_FindEventType(pubSub, EventName);
-
-	if (event)
-	{
-		status = 0;
-
-		for (index = 0; index < event->EventHandlerCount; index++)
 		{
-			if (event->EventHandlers[index] == EventHandler)
-			{
-				event->EventHandlers[index] = NULL;
-				event->EventHandlerCount--;
-				MoveMemory(&event->EventHandlers[index], &event->EventHandlers[index + 1],
-				           (MAX_EVENT_HANDLERS - index - 1) * sizeof(pEventHandler));
-				status = 1;
-			}
+			const size_t idx = event->EventHandlerCount++;
+			event->EventHandlers[idx] = EventHandler;
+			invokers->Invokers[idx] = Invoker;
+			status = 0;
 		}
 	}
 
@@ -158,33 +179,103 @@ int PubSub_Unsubscribe(wPubSub* pubSub, const char* EventName, pEventHandler Eve
 	return status;
 }
 
-int PubSub_OnEvent(wPubSub* pubSub, const char* EventName, void* context, wEventArgs* e)
+int PubSub_Subscribe(wPubSub* pubSub, const char* EventName, ...)
 {
-	int index;
-	wEventType* event;
+	va_list ap = WINPR_C_ARRAY_INIT;
+	va_start(ap, EventName);
+	pEventHandler EventHandler = va_arg(ap, pEventHandler);
+	va_end(ap);
+
+	return PubSub_SubscribeEx(pubSub, EventName, EventHandler, nullptr);
+}
+
+int PubSub_Unsubscribe(wPubSub* pubSub, const char* EventName, ...)
+{
 	int status = -1;
+	WINPR_ASSERT(pubSub);
+	WINPR_ASSERT(EventName);
+
+	va_list ap = WINPR_C_ARRAY_INIT;
+	va_start(ap, EventName);
+	pEventHandler EventHandler = va_arg(ap, pEventHandler);
+	va_end(ap);
 
 	if (pubSub->synchronized)
 		PubSub_Lock(pubSub);
 
-	event = PubSub_FindEventType(pubSub, EventName);
+	size_t eventIndex = 0;
+	if (PubSub_FindEventTypeIndex(pubSub, EventName, &eventIndex))
+	{
+		wEventType* event = &pubSub->events[eventIndex];
+		wEventInvokers* invokers = &pubSub->invokers[eventIndex];
+		status = 0;
+
+		size_t index = 0;
+		while (index < event->EventHandlerCount)
+		{
+			if (event->EventHandlers[index] == EventHandler)
+			{
+				event->EventHandlerCount--;
+				const size_t tail = event->EventHandlerCount - index;
+				if (tail > 0)
+				{
+					MoveMemory((void*)&event->EventHandlers[index],
+					           (const void*)&event->EventHandlers[index + 1],
+					           tail * sizeof(pEventHandler));
+					MoveMemory((void*)&invokers->Invokers[index],
+					           (const void*)&invokers->Invokers[index + 1],
+					           tail * sizeof(pEventInvoker));
+				}
+				event->EventHandlers[event->EventHandlerCount] = nullptr;
+				invokers->Invokers[event->EventHandlerCount] = nullptr;
+				status = 1;
+			}
+			else
+				index++;
+		}
+	}
 
 	if (pubSub->synchronized)
 		PubSub_Unlock(pubSub);
 
-	if (event)
-	{
-		status = 0;
+	return status;
+}
 
-		for (index = 0; index < event->EventHandlerCount; index++)
+int PubSub_OnEvent(wPubSub* pubSub, const char* EventName, void* context, const wEventArgs* e)
+{
+	WINPR_ASSERT(pubSub);
+	WINPR_ASSERT(EventName);
+	WINPR_ASSERT(e);
+
+	if (!pubSub)
+	{
+		WLog_ERR(TAG, "pubSub(%s)=nullptr!", EventName);
+		return -1;
+	}
+
+	if (pubSub->synchronized)
+		PubSub_Lock(pubSub);
+
+	int status = 0;
+	size_t eventIndex = 0;
+	if (PubSub_FindEventTypeIndex(pubSub, EventName, &eventIndex))
+	{
+		for (size_t index = 0; index < pubSub->events[eventIndex].EventHandlerCount; index++)
 		{
-			if (event->EventHandlers[index])
+			const pEventHandler handler = pubSub->events[eventIndex].EventHandlers[index];
+			const pEventInvoker invoker = pubSub->invokers[eventIndex].Invokers[index];
+			if (handler)
 			{
-				event->EventHandlers[index](context, e);
+				if (invoker)
+					invoker(handler, context, e);
+				else
+					handler(context, e);
 				status++;
 			}
 		}
 	}
+	if (pubSub->synchronized)
+		PubSub_Unlock(pubSub);
 
 	return status;
 }
@@ -195,34 +286,34 @@ int PubSub_OnEvent(wPubSub* pubSub, const char* EventName, void* context, wEvent
 
 wPubSub* PubSub_New(BOOL synchronized)
 {
-	wPubSub* pubSub = NULL;
-
-	pubSub = (wPubSub*)malloc(sizeof(wPubSub));
+	wPubSub* pubSub = (wPubSub*)calloc(1, sizeof(wPubSub));
 
 	if (!pubSub)
-		return NULL;
+		return nullptr;
 
 	pubSub->synchronized = synchronized;
 
 	if (pubSub->synchronized && !InitializeCriticalSectionAndSpinCount(&pubSub->lock, 4000))
-	{
-		free(pubSub);
-		return NULL;
-	}
+		goto fail;
 
 	pubSub->count = 0;
 	pubSub->size = 64;
 
 	pubSub->events = (wEventType*)calloc(pubSub->size, sizeof(wEventType));
 	if (!pubSub->events)
-	{
-		if (pubSub->synchronized)
-			DeleteCriticalSection(&pubSub->lock);
-		free(pubSub);
-		return NULL;
-	}
+		goto fail;
+
+	pubSub->invokers = (wEventInvokers*)calloc(pubSub->size, sizeof(wEventInvokers));
+	if (!pubSub->invokers)
+		goto fail;
 
 	return pubSub;
+fail:
+	WINPR_PRAGMA_DIAG_PUSH
+	WINPR_PRAGMA_DIAG_IGNORED_MISMATCHED_DEALLOC
+	PubSub_Free(pubSub);
+	WINPR_PRAGMA_DIAG_POP
+	return nullptr;
 }
 
 void PubSub_Free(wPubSub* pubSub)
@@ -232,6 +323,7 @@ void PubSub_Free(wPubSub* pubSub)
 		if (pubSub->synchronized)
 			DeleteCriticalSection(&pubSub->lock);
 
+		free(pubSub->invokers);
 		free(pubSub->events);
 		free(pubSub);
 	}

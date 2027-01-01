@@ -16,74 +16,123 @@
  * limitations under the License.
  */
 
-#ifdef HAVE_CONFIG_H
-#include "config.h"
-#endif
+#include <freerdp/config.h>
+
+#include <winpr/assert.h>
 
 #include "shadow_surface.h"
 
 #include "shadow_screen.h"
 #include "shadow_lobby.h"
 
+/* The surface coordinate domain is the framebuffer the clients see. In legacy
+ * single-monitor mode it is also the capture domain of the selected monitor,
+ * so the surface keeps that monitor's physical origin. A virtual-screen
+ * surface is normalized to the bounding rectangle of the monitor topology:
+ * framebuffer coordinate (0,0) is virtualScreen(left,top), which can itself
+ * be negative in physical desktop coordinates. */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_screen_surface_geometry(rdpShadowServer* server, UINT16* x, UINT16* y,
+                                           UINT32* width, UINT32* height)
+{
+	WINPR_ASSERT(server);
+	WINPR_ASSERT(server->subsystem);
+	WINPR_ASSERT(x);
+	WINPR_ASSERT(y);
+	WINPR_ASSERT(width);
+	WINPR_ASSERT(height);
+
+	rdpShadowSubsystem* subsystem = server->subsystem;
+	const MONITOR_DEF* monitor = nullptr;
+	INT64 surfaceX = 0;
+	INT64 surfaceY = 0;
+
+	if (subsystem->useVirtualScreen)
+	{
+		monitor = &subsystem->virtualScreen;
+	}
+	else
+	{
+		WINPR_ASSERT(subsystem->selectedMonitor < ARRAYSIZE(subsystem->monitors));
+		monitor = &subsystem->monitors[subsystem->selectedMonitor];
+		surfaceX = monitor->left;
+		surfaceY = monitor->top;
+	}
+
+	WINPR_ASSERT(monitor);
+	const INT64 surfaceWidth = (INT64)monitor->right - monitor->left + 1;
+	const INT64 surfaceHeight = (INT64)monitor->bottom - monitor->top + 1;
+
+	if ((surfaceX < 0) || (surfaceX > UINT16_MAX) || (surfaceY < 0) || (surfaceY > UINT16_MAX) ||
+	    (surfaceWidth < 1) || (surfaceWidth > UINT16_MAX) || (surfaceHeight < 1) ||
+	    (surfaceHeight > UINT16_MAX))
+		return FALSE;
+
+	*x = (UINT16)surfaceX;
+	*y = (UINT16)surfaceY;
+	*width = (UINT32)surfaceWidth;
+	*height = (UINT32)surfaceHeight;
+	return TRUE;
+}
+
 rdpShadowScreen* shadow_screen_new(rdpShadowServer* server)
 {
-	int x, y;
-	int width, height;
-	rdpShadowScreen* screen;
-	rdpShadowSubsystem* subsystem;
-	MONITOR_DEF* primary;
+	WINPR_ASSERT(server);
+	WINPR_ASSERT(server->subsystem);
 
-	screen = (rdpShadowScreen*)calloc(1, sizeof(rdpShadowScreen));
+	rdpShadowScreen* screen = (rdpShadowScreen*)calloc(1, sizeof(rdpShadowScreen));
 
 	if (!screen)
-		goto out_error;
+		goto fail;
 
 	screen->server = server;
-	subsystem = server->subsystem;
 
-	if (!InitializeCriticalSectionAndSpinCount(&(screen->lock), 4000))
-		goto out_free;
+	{
+		if (!InitializeCriticalSectionAndSpinCount(&(screen->lock), 4000))
+			goto fail;
 
-	region16_init(&(screen->invalidRegion));
+		region16_init(&(screen->invalidRegion));
 
-	primary = &(subsystem->monitors[subsystem->selectedMonitor]);
+		{
+			UINT16 x = 0;
+			UINT16 y = 0;
+			UINT32 width = 0;
+			UINT32 height = 0;
 
-	x = primary->left;
-	y = primary->top;
-	width = primary->right - primary->left;
-	height = primary->bottom - primary->top;
+			if (!shadow_screen_surface_geometry(server, &x, &y, &width, &height))
+				goto fail;
 
-	screen->width = width;
-	screen->height = height;
+			screen->width = width;
+			screen->height = height;
 
-	screen->primary = shadow_surface_new(server, x, y, width, height);
+			screen->primary = shadow_surface_new(server, x, y, width, height);
 
-	if (!screen->primary)
-		goto out_free_region;
+			if (!screen->primary)
+				goto fail;
 
-	server->surface = screen->primary;
+			server->surface = screen->primary;
 
-	screen->lobby = shadow_surface_new(server, x, y, width, height);
+			screen->lobby = shadow_surface_new(server, x, y, width, height);
+		}
+	}
 
 	if (!screen->lobby)
-		goto out_free_primary;
+		goto fail;
 
 	server->lobby = screen->lobby;
 
-	shadow_client_init_lobby(server);
+	if (!shadow_client_init_lobby(server))
+		goto fail;
 
 	return screen;
 
-out_free_primary:
-	shadow_surface_free(screen->primary);
-	server->surface = screen->primary = NULL;
-out_free_region:
-	region16_uninit(&(screen->invalidRegion));
-	DeleteCriticalSection(&(screen->lock));
-out_free:
-	free(screen);
-out_error:
-	return NULL;
+fail:
+	WINPR_PRAGMA_DIAG_PUSH
+	WINPR_PRAGMA_DIAG_IGNORED_MISMATCHED_DEALLOC
+	shadow_screen_free(screen);
+	WINPR_PRAGMA_DIAG_POP
+
+	return nullptr;
 }
 
 void shadow_screen_free(rdpShadowScreen* screen)
@@ -98,13 +147,13 @@ void shadow_screen_free(rdpShadowScreen* screen)
 	if (screen->primary)
 	{
 		shadow_surface_free(screen->primary);
-		screen->primary = NULL;
+		screen->primary = nullptr;
 	}
 
 	if (screen->lobby)
 	{
 		shadow_surface_free(screen->lobby);
-		screen->lobby = NULL;
+		screen->lobby = nullptr;
 	}
 
 	free(screen);
@@ -112,21 +161,18 @@ void shadow_screen_free(rdpShadowScreen* screen)
 
 BOOL shadow_screen_resize(rdpShadowScreen* screen)
 {
-	int x, y;
-	int width, height;
-	MONITOR_DEF* primary;
-	rdpShadowSubsystem* subsystem;
-
 	if (!screen)
 		return FALSE;
 
-	subsystem = screen->server->subsystem;
-	primary = &(subsystem->monitors[subsystem->selectedMonitor]);
+	WINPR_ASSERT(screen->server);
 
-	x = primary->left;
-	y = primary->top;
-	width = primary->right - primary->left;
-	height = primary->bottom - primary->top;
+	UINT16 x = 0;
+	UINT16 y = 0;
+	UINT32 width = 0;
+	UINT32 height = 0;
+
+	if (!shadow_screen_surface_geometry(screen->server, &x, &y, &width, &height))
+		return FALSE;
 
 	if (shadow_surface_resize(screen->primary, x, y, width, height) &&
 	    shadow_surface_resize(screen->lobby, x, y, width, height))
@@ -136,7 +182,7 @@ BOOL shadow_screen_resize(rdpShadowScreen* screen)
 			/* screen size is changed. Store new size and reinit lobby */
 			screen->width = width;
 			screen->height = height;
-			shadow_client_init_lobby(screen->server);
+			return shadow_client_init_lobby(screen->server);
 		}
 		return TRUE;
 	}

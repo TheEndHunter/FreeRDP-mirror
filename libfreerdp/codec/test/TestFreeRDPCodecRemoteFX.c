@@ -205,7 +205,31 @@ static BYTE encodeDataSample[] = {
 	0xc5, 0xcc, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00
 };
 
-static UINT32 refImage
+/* One 64x64 tile whose luma plane codes a single coefficient HL1[0] = 2 with all quantization
+ * values set to 15: after dequantization the coefficient no longer fits INT16 and the inverse DWT
+ * sums overflow. The decoder must saturate, not abort. */
+static BYTE largeCoefficientSample[] = {
+	/* SYNC, CODEC_VERSIONS, CHANNELS, CONTEXT */
+	0xc0, 0xcc, 0x0c, 0x00, 0x00, 0x00, 0xca, 0xac, 0xcc, 0xca, 0x00, 0x01, 0xc1, 0xcc, 0x0a, 0x00,
+	0x00, 0x00, 0x01, 0x01, 0x00, 0x01, 0xc2, 0xcc, 0x0c, 0x00, 0x00, 0x00, 0x01, 0x00, 0x40, 0x00,
+	0x40, 0x00, 0xc3, 0xcc, 0x0d, 0x00, 0x00, 0x00, 0x01, 0xff, 0x00, 0x40, 0x00, 0x28, 0x02,
+
+	/* FRAME_BEGIN, REGION */
+	0xc4, 0xcc, 0x0e, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0xc6, 0xcc,
+	0x17, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x40,
+	0x00, 0xc1, 0xca, 0x01, 0x00,
+
+	/* TILESET, quantization values 15, one tile */
+	0xc7, 0xcc, 0x3a, 0x00, 0x00, 0x00, 0x01, 0x00, 0xc2, 0xca, 0x00, 0x00, 0x00, 0x00, 0x01, 0x40,
+	0x01, 0x00, 0x1f, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xc3, 0xca, 0x1f, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x88, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+
+	/* FRAME_END */
+	0xc5, 0xcc, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00
+};
+
+static UINT32 srefImage
     [] = { /* 4.2.4.4 Inverse Color Conversion */
 	       0x00229cdf, 0x00249de0, 0x00259fe2, 0x002ca5e8, 0x00229cdf, 0x00229ce0, 0x00239de0,
 	       0x00229ce0, 0x00229cdf, 0x00229cdf, 0x00239ce0, 0x00249ce0, 0x00249ce0, 0x00219ce3,
@@ -795,62 +819,66 @@ static UINT32 refImage
 	       0x00129bf5
     };
 
-#define IMG_WIDTH 64
-#define IMG_HEIGHT 64
-#define FORMAT_SIZE 4
+#define IMG_WIDTH 64ULL
+#define IMG_HEIGHT 64ULL
+#define FORMAT_SIZE 4ULL
 #define FORMAT PIXEL_FORMAT_XRGB32
 
-static INLINE size_t fuzzyCompare(BYTE b1, BYTE b2)
+static inline size_t fuzzyCompare(BYTE b1, BYTE b2)
 {
 	if (b1 > b2)
 		return b1 - b2;
 	return b2 - b1;
 }
 
-static BOOL fuzzyCompareImage(const UINT32* refImage, const BYTE* img, size_t npixels)
+static BOOL fuzzyCompareImage(const UINT32* crefImage, const BYTE* img, size_t npixels)
 {
-	size_t i;
 	size_t totalDelta = 0;
 
-	for (i = 0; i < npixels; i++, refImage++)
+	for (size_t i = 0; i < npixels; i++, crefImage++)
 	{
 		BYTE A = *img++;
 		BYTE R = *img++;
 		BYTE G = *img++;
 		BYTE B = *img++;
-		size_t delta;
+		size_t delta = 0;
 
 		if (A != 0x00)
 			return FALSE;
 
-		delta = fuzzyCompare(R, (*refImage & 0x00ff0000) >> 16);
+		delta = fuzzyCompare(R, (*crefImage & 0x00ff0000) >> 16);
 		if (delta > 1)
 			return FALSE;
 		totalDelta += delta;
 
-		delta = fuzzyCompare(G, (*refImage & 0x0000ff00) >> 8);
+		delta = fuzzyCompare(G, (*crefImage & 0x0000ff00) >> 8);
 		if (delta > 1)
 			return FALSE;
 		totalDelta += delta;
 
-		delta = fuzzyCompare(B, (*refImage & 0x0000ff));
+		delta = fuzzyCompare(B, (*crefImage & 0x0000ff));
 		if (delta > 1)
 			return FALSE;
 		totalDelta += delta;
 	}
 
-	WLog_DBG("test", "totalDelta=%d (npixels=%d)", totalDelta, npixels);
+	WLog_DBG("test", "totalDelta=%" PRIuz " (npixels=%" PRIuz ")", totalDelta, npixels);
 	return TRUE;
 }
 
 int TestFreeRDPCodecRemoteFX(int argc, char* argv[])
 {
 	int rc = -1;
-	REGION16 region = { 0 };
-	RFX_CONTEXT* context = NULL;
-	BYTE* dest = NULL;
+	REGION16 region = WINPR_C_ARRAY_INIT;
+	RFX_CONTEXT* context = nullptr;
+	BYTE* dest = nullptr;
 	size_t stride = FORMAT_SIZE * IMG_WIDTH;
 
+	WINPR_UNUSED(argc);
+	WINPR_UNUSED(argv);
+
+	/* use default threading options here, pass zero as
+	 * ThreadingFlags */
 	context = rfx_context_new(FALSE);
 	if (!context)
 		goto fail;
@@ -870,13 +898,12 @@ int TestFreeRDPCodecRemoteFX(int argc, char* argv[])
 		goto fail;
 	region16_print(&region);
 
-#if 0
-	FILE *f = fopen("/tmp/windows.data", "w");
-	fwrite(dest, IMG_WIDTH * IMG_HEIGHT, FORMAT_SIZE, f);
-	fclose(f);
-#endif
+	if (!fuzzyCompareImage(srefImage, dest, IMG_WIDTH * IMG_HEIGHT))
+		goto fail;
 
-	if (!fuzzyCompareImage(refImage, dest, IMG_WIDTH * IMG_HEIGHT))
+	region16_clear(&region);
+	if (!rfx_process_message(context, largeCoefficientSample, sizeof(largeCoefficientSample), 0, 0,
+	                         dest, FORMAT, stride, IMG_HEIGHT, &region))
 		goto fail;
 
 	rc = 0;

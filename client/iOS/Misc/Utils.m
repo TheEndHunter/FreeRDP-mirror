@@ -14,7 +14,7 @@
 
 #import <freerdp/input.h>
 #import <freerdp/version.h>
-#import "config.h"
+#import <freerdp/config.h>
 
 #include <sys/types.h>
 #include <sys/sysctl.h>
@@ -49,6 +49,39 @@ NSString *LocalizedFitScreen()
 	                                       @"(Full Screen on iPad, reasonable size on iPhone)");
 }
 
+NSString *LocalizedFitScreen75()
+{
+	return NSLocalizedString(@"Automatic (75%)",
+	                         @"Screen resolution selector: Automatic resolution at 75% of the "
+	                         @"screen's pixel size (larger text)");
+}
+
+NSString *LocalizedFitScreen50()
+{
+	return NSLocalizedString(@"Automatic (50%)",
+	                         @"Screen resolution selector: Automatic resolution at 50% of the "
+	                         @"screen's pixel size (larger text)");
+}
+
+BOOL IsFitScreenOption(TSXScreenOptions type)
+{
+	return (type == TSXScreenOptionFitScreen || type == TSXScreenOptionFitScreen75 ||
+	        type == TSXScreenOptionFitScreen50);
+}
+
+CGFloat FitScreenScale(TSXScreenOptions type)
+{
+	switch (type)
+	{
+		case TSXScreenOptionFitScreen75:
+			return 0.75f;
+		case TSXScreenOptionFitScreen50:
+			return 0.5f;
+		default:
+			return 1.0f;
+	}
+}
+
 NSString *LocalizedCustom()
 {
 	return NSLocalizedString(@"Custom", @"Screen resolution selector: Custom");
@@ -63,6 +96,16 @@ BOOL ScanScreenResolution(NSString *description, int *width, int *height, TSXScr
 	if ([description isEqualToString:LocalizedFitScreen()])
 	{
 		*type = TSXScreenOptionFitScreen;
+		return YES;
+	}
+	else if ([description isEqualToString:LocalizedFitScreen75()])
+	{
+		*type = TSXScreenOptionFitScreen75;
+		return YES;
+	}
+	else if ([description isEqualToString:LocalizedFitScreen50()])
+	{
+		*type = TSXScreenOptionFitScreen50;
 		return YES;
 	}
 	else if ([description isEqualToString:LocalizedCustom()])
@@ -87,6 +130,10 @@ NSString *ScreenResolutionDescription(TSXScreenOptions type, int width, int heig
 {
 	if (type == TSXScreenOptionFitScreen)
 		return LocalizedFitScreen();
+	else if (type == TSXScreenOptionFitScreen75)
+		return LocalizedFitScreen75();
+	else if (type == TSXScreenOptionFitScreen50)
+		return LocalizedFitScreen50();
 	else if (type == TSXScreenOptionCustom)
 		return LocalizedCustom();
 
@@ -113,6 +160,8 @@ NSArray *ResolutionModes()
 {
 	NSArray *array =
 	    [NSArray arrayWithObjects:ScreenResolutionDescription(TSXScreenOptionFitScreen, 0, 0),
+	                              ScreenResolutionDescription(TSXScreenOptionFitScreen75, 0, 0),
+	                              ScreenResolutionDescription(TSXScreenOptionFitScreen50, 0, 0),
 	                              ScreenResolutionDescription(TSXScreenOptionFixed, 640, 480),
 	                              ScreenResolutionDescription(TSXScreenOptionFixed, 800, 600),
 	                              ScreenResolutionDescription(TSXScreenOptionFixed, 1024, 768),
@@ -130,7 +179,7 @@ NSArray *ResolutionModes()
 
 NSString *LocalizedAutomaticSecurity()
 {
-	return NSLocalizedString(@"Automatic", @"Automatic protocl security selection");
+	return NSLocalizedString(@"Automatic", @"Automatic protocol security selection");
 }
 
 NSString *ProtocolSecurityDescription(TSXProtocolSecurityOptions type)
@@ -184,6 +233,31 @@ NSDictionary *SelectionForSecuritySetting()
 	        forKey:ProtocolSecurityDescription(TSXProtocolSecurityTLS)];
 	[dict setValue:[NSNumber numberWithInt:TSXProtocolSecurityNLA]
 	        forKey:ProtocolSecurityDescription(TSXProtocolSecurityNLA)];
+	return dict;
+}
+
+#pragma mark Audio Playback
+
+NSString *AudioPlaybackDescription(TSXAudioPlaybackOptions type)
+{
+	if (type == TSXAudioPlaybackServer)
+		return NSLocalizedString(@"Play on Server",
+		                         @"Sound selection: play on the remote computer");
+	else if (type == TSXAudioPlaybackSilent)
+		return NSLocalizedString(@"Do not play", @"Sound selection: do not play sound");
+
+	return NSLocalizedString(@"Play on Device", @"Sound selection: play on this device");
+}
+
+NSDictionary *SelectionForAudioPlaybackSetting()
+{
+	OrderedDictionary *dict = [OrderedDictionary dictionaryWithCapacity:3];
+	[dict setValue:[NSNumber numberWithInt:TSXAudioPlaybackLocal]
+	        forKey:AudioPlaybackDescription(TSXAudioPlaybackLocal)];
+	[dict setValue:[NSNumber numberWithInt:TSXAudioPlaybackServer]
+	        forKey:AudioPlaybackDescription(TSXAudioPlaybackServer)];
+	[dict setValue:[NSNumber numberWithInt:TSXAudioPlaybackSilent]
+	        forKey:AudioPlaybackDescription(TSXAudioPlaybackSilent)];
 	return dict;
 }
 
@@ -247,27 +321,19 @@ NSMutableArray *FilterHistory(NSArray *history, NSString *filterStr)
 #pragma mark Version Info
 NSString *TSXAppFullVersion()
 {
-	return [NSString stringWithUTF8String:GIT_REVISION];
+	return [NSString stringWithUTF8String:FREERDP_GIT_REVISION];
 }
 
 #pragma mark iPad/iPhone detection
 
 BOOL IsPad()
 {
-#ifdef UI_USER_INTERFACE_IDIOM
-	return (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad);
-#else
-	return NO;
-#endif
+	return ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad);
 }
 
 BOOL IsPhone()
 {
-#ifdef UI_USER_INTERFACE_IDIOM
-	return (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPhone);
-#else
-	return NO;
-#endif
+	return ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone);
 }
 
 // set mouse buttons swapped flag
@@ -326,15 +392,6 @@ CGFloat GetScrollGestureDelta()
 	return 10.0f;
 }
 
-// this hack activates the iphone's WWAN interface in case it is offline
-void WakeUpWWAN()
-{
-	NSURL *url = [[[NSURL alloc] initWithString:@"http://www.nonexistingdummyurl.com"] autorelease];
-	// NSData * data =
-	[NSData dataWithContentsOfURL:url]; // we don't need data but assigning one causes a "data not
-	                                    // used" compiler warning
-}
-
 #pragma mark System Info functions
 
 NSString *TSXGetPrimaryMACAddress(NSString *sep)
@@ -348,7 +405,7 @@ NSString *TSXGetPrimaryMACAddress(NSString *sep)
 		return macaddress;
 	}
 
-	for (struct ifaddrs *cursor = addrs; cursor != NULL; cursor = cursor->ifa_next)
+	for (struct ifaddrs *cursor = addrs; cursor != nullptr; cursor = cursor->ifa_next)
 	{
 		if (strcmp(cursor->ifa_name, "en0"))
 			continue;
@@ -388,9 +445,9 @@ BOOL TSXDeviceHasJailBreak()
 NSString *TSXGetPlatform()
 {
 	size_t size;
-	sysctlbyname("hw.machine", NULL, &size, NULL, 0);
+	sysctlbyname("hw.machine", nullptr, &size, nullptr, 0);
 	char *machine = malloc(size);
-	sysctlbyname("hw.machine", machine, &size, NULL, 0);
+	sysctlbyname("hw.machine", machine, &size, nullptr, 0);
 	NSString *platform = [NSString stringWithCString:machine encoding:NSASCIIStringEncoding];
 	free(machine);
 	return platform;

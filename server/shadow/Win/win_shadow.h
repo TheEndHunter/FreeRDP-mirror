@@ -43,13 +43,30 @@ struct win_shadow_subsystem
 	int width;
 	int height;
 
+	/* Ctrl and Alt held on the remote keyboard: with Delete, the secure
+	 * attention sequence */
+	BOOL ctrlDown;
+	BOOL altDown;
+
+	/* the sound capture (win_audio.c) */
+	HANDLE audioThread;
+	HANDLE audioStopEvent;
+	HANDLE captureThread;
+	HANDLE captureStopEvent;
+
 #ifdef WITH_WDS_API
 	HWND hWnd;
 	shwContext* shw;
 	HANDLE RdpUpdateEnterEvent;
 	HANDLE RdpUpdateLeaveEvent;
+	HANDLE RdpUpdateCancelEvent;
+	CRITICAL_SECTION wdsProducerLock;
 	rdpAssistanceFile* pAssistanceFile;
 	_IRDPSessionEvents* pSessionEvents;
+	IConnectionPoint* pConnectionPoint;
+	DWORD sessionEventCookie;
+	BOOL wdsOleInitialized;
+	BOOL wdsComInitialized;
 	IRDPSRAPISharingSession* pSharingSession;
 	IRDPSRAPIInvitation* pInvitation;
 	IRDPSRAPIInvitationManager* pInvitationMgr;
@@ -74,6 +91,16 @@ struct win_shadow_subsystem
 	DXGI_OUTDUPL_FRAME_INFO dxgiFrameInfo;
 	ID3D11DeviceContext* dxgiDeviceContext;
 	IDXGIOutputDuplication* dxgiOutputDuplication;
+	/* the input desktop is one this process may not capture (the secure desktop for a process
+	 * in the user's session): capture is paused */
+	BOOL dxgiDenied;
+	/* the earliest time the capture loop may create a missing duplication again: soon after a
+	 * refused desktop, at a low rate after a failure which does not recover by itself */
+	UINT64 dxgiRetryTime;
+	/* consecutive duplication initialization failures, reset by the first success */
+	UINT dxgiInitFailureCount;
+	/* whether a mode-change retry was already logged at info level */
+	BOOL dxgiModeChangeLogged;
 #endif
 };
 
@@ -81,6 +108,12 @@ struct win_shadow_subsystem
 extern "C"
 {
 #endif
+
+	/* Refreshes the monitor definition and the shadow screen when the
+	 * desktop display mode changed. Returns 1 when the geometry changed,
+	 * 0 when it did not and <0 on fatal error. */
+	WINPR_ATTR_NODISCARD
+	int win_shadow_check_resize(winShadowSubsystem* subsystem);
 
 #ifdef __cplusplus
 }

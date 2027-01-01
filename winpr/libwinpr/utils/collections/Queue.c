@@ -17,13 +17,43 @@
  * limitations under the License.
  */
 
-#ifdef HAVE_CONFIG_H
-#include "config.h"
-#endif
+#include <winpr/config.h>
 
 #include <winpr/crt.h>
+#include <winpr/assert.h>
 
 #include <winpr/collections.h>
+
+struct s_wQueue
+{
+	size_t capacity;
+	size_t growthFactor;
+	BOOL synchronized;
+
+	BYTE padding[4];
+
+	size_t head;
+	size_t tail;
+	size_t size;
+	uintptr_t* array;
+	CRITICAL_SECTION lock;
+	HANDLE event;
+
+	wObject object;
+	BOOL haveLock;
+
+	BYTE padding2[4];
+};
+
+static inline void* uptr2void(uintptr_t ptr)
+{
+	return (void*)ptr;
+}
+
+static inline uintptr_t void2uptr(const void* ptr)
+{
+	return (uintptr_t)ptr;
+}
 
 /**
  * C equivalent of the C# Queue Class:
@@ -38,17 +68,28 @@
  * Gets the number of elements contained in the Queue.
  */
 
-int Queue_Count(wQueue* queue)
+size_t Queue_Count(wQueue* queue)
 {
-	int ret;
+	size_t ret = 0;
 
-	if (queue->synchronized)
-		EnterCriticalSection(&queue->lock);
+	Queue_Lock(queue);
 
 	ret = queue->size;
 
-	if (queue->synchronized)
-		LeaveCriticalSection(&queue->lock);
+	Queue_Unlock(queue);
+
+	return ret;
+}
+
+size_t Queue_Capacity(wQueue* queue)
+{
+	WINPR_ASSERT(queue);
+
+	Queue_Lock(queue);
+
+	const size_t ret = queue->capacity;
+
+	Queue_Unlock(queue);
 
 	return ret;
 }
@@ -59,7 +100,9 @@ int Queue_Count(wQueue* queue)
 
 void Queue_Lock(wQueue* queue)
 {
-	EnterCriticalSection(&queue->lock);
+	WINPR_ASSERT(queue);
+	if (queue->synchronized)
+		EnterCriticalSection(&queue->lock);
 }
 
 /**
@@ -68,7 +111,9 @@ void Queue_Lock(wQueue* queue)
 
 void Queue_Unlock(wQueue* queue)
 {
-	LeaveCriticalSection(&queue->lock);
+	WINPR_ASSERT(queue);
+	if (queue->synchronized)
+		LeaveCriticalSection(&queue->lock);
 }
 
 /**
@@ -77,7 +122,14 @@ void Queue_Unlock(wQueue* queue)
 
 HANDLE Queue_Event(wQueue* queue)
 {
+	WINPR_ASSERT(queue);
 	return queue->event;
+}
+
+wObject* Queue_Object(wQueue* queue)
+{
+	WINPR_ASSERT(queue);
+	return &queue->object;
 }
 
 /**
@@ -90,99 +142,154 @@ HANDLE Queue_Event(wQueue* queue)
 
 void Queue_Clear(wQueue* queue)
 {
-	int index;
+	Queue_Lock(queue);
 
-	if (queue->synchronized)
-		EnterCriticalSection(&queue->lock);
-
-	for (index = queue->head; index != queue->tail; index = (index + 1) % queue->capacity)
+	size_t index = queue->head;
+	for (size_t count = 0; count < queue->size; count++)
 	{
 		if (queue->object.fnObjectFree)
-			queue->object.fnObjectFree(queue->array[index]);
+		{
+			void* obj = uptr2void(queue->array[index]);
+			queue->object.fnObjectFree(obj);
+		}
 
-		queue->array[index] = NULL;
+		queue->array[index] = 0;
+		index = (index + 1) % queue->capacity;
 	}
 
 	queue->size = 0;
 	queue->head = queue->tail = 0;
-
-	if (queue->synchronized)
-		LeaveCriticalSection(&queue->lock);
+	(void)ResetEvent(queue->event);
+	Queue_Unlock(queue);
 }
 
 /**
  * Determines whether an element is in the Queue.
  */
 
-BOOL Queue_Contains(wQueue* queue, void* obj)
+BOOL Queue_Contains(wQueue* queue, const void* obj)
 {
-	int index;
 	BOOL found = FALSE;
 
-	if (queue->synchronized)
-		EnterCriticalSection(&queue->lock);
+	Queue_Lock(queue);
 
-	for (index = 0; index < queue->tail; index++)
+	size_t index = queue->head;
+	for (size_t count = 0; count < queue->size; count++)
 	{
-		if (queue->object.fnObjectEquals(queue->array[index], obj))
+		void* ptr = uptr2void(queue->array[index]);
+		if (queue->object.fnObjectEquals(ptr, obj))
 		{
 			found = TRUE;
 			break;
 		}
+		index = (index + 1) % queue->capacity;
 	}
 
-	if (queue->synchronized)
-		LeaveCriticalSection(&queue->lock);
+	Queue_Unlock(queue);
 
 	return found;
+}
+
+static BOOL Queue_EnsureCapacity(wQueue* queue, size_t count)
+{
+	BOOL res = TRUE;
+	const size_t blocksize = 32ull;
+	WINPR_ASSERT(queue);
+
+	if (queue->growthFactor > SIZE_MAX / blocksize)
+		return FALSE;
+
+	const size_t increment = blocksize * queue->growthFactor;
+	if (queue->size > SIZE_MAX - count)
+		return FALSE;
+
+	const size_t required = queue->size + count;
+	if (required > queue->capacity)
+	{
+		const size_t old_capacity = queue->capacity;
+		if (required > SIZE_MAX - increment)
+			return FALSE;
+
+		const size_t new_capacity = required + increment - required % increment;
+		if (new_capacity > SIZE_MAX / sizeof(BYTE*))
+			return FALSE;
+
+		uintptr_t* newArray = (uintptr_t*)realloc(queue->array, sizeof(uintptr_t) * new_capacity);
+
+		if (!newArray)
+			return FALSE;
+
+		queue->capacity = new_capacity;
+		queue->array = newArray;
+		ZeroMemory(&(queue->array[old_capacity]),
+		           (new_capacity - old_capacity) * sizeof(uintptr_t));
+
+		/* rearrange wrapped entries */
+		if (queue->tail <= queue->head)
+		{
+			const size_t tocopy = queue->tail;
+			const size_t slots = new_capacity - old_capacity;
+			const size_t batch = (tocopy < slots) ? tocopy : slots;
+
+			CopyMemory(&(queue->array[old_capacity]), queue->array, batch * sizeof(uintptr_t));
+
+			/* Tail is decremented. if the whole thing is appended
+			 * just move the existing tail by old_capacity */
+			if (tocopy < slots)
+			{
+				ZeroMemory(queue->array, batch * sizeof(uintptr_t));
+				queue->tail += old_capacity;
+			}
+			else
+			{
+				const size_t remain = queue->tail - batch;
+				const size_t movesize = remain * sizeof(uintptr_t);
+				res = memmove_s(queue->array, queue->tail * sizeof(uintptr_t), &queue->array[batch],
+				                movesize) >= 0;
+
+				const size_t zerooffset = remain;
+				const size_t zerosize = (queue->tail - remain) * sizeof(uintptr_t);
+				ZeroMemory(&queue->array[zerooffset], zerosize);
+				queue->tail -= batch;
+			}
+		}
+	}
+	return res;
 }
 
 /**
  * Adds an object to the end of the Queue.
  */
 
-BOOL Queue_Enqueue(wQueue* queue, void* obj)
+BOOL Queue_Enqueue(wQueue* queue, const void* obj)
 {
 	BOOL ret = TRUE;
 
-	if (queue->synchronized)
-		EnterCriticalSection(&queue->lock);
+	Queue_Lock(queue);
 
-	if (queue->size == queue->capacity)
+	if (!Queue_EnsureCapacity(queue, 1))
+		goto out;
+
+	if (queue->object.fnObjectNew)
+		queue->array[queue->tail] = void2uptr(queue->object.fnObjectNew(obj));
+	else
+		queue->array[queue->tail] = void2uptr(obj);
+
+	queue->tail = (queue->tail + 1) % queue->capacity;
+
 	{
-		int old_capacity;
-		int new_capacity;
-		void** newArray;
-		old_capacity = queue->capacity;
-		new_capacity = queue->capacity * queue->growthFactor;
-		newArray = (void**)realloc(queue->array, sizeof(void*) * new_capacity);
+		const BOOL signalSet = queue->size == 0;
+		queue->size++;
 
-		if (!newArray)
+		if (signalSet)
 		{
-			ret = FALSE;
-			goto out;
-		}
-
-		queue->capacity = new_capacity;
-		queue->array = newArray;
-		ZeroMemory(&(queue->array[old_capacity]), (new_capacity - old_capacity) * sizeof(void*));
-
-		/* rearrange wrapped entries */
-		if (queue->tail <= queue->head)
-		{
-			CopyMemory(&(queue->array[old_capacity]), queue->array, queue->tail * sizeof(void*));
-			queue->tail += old_capacity;
+			if (!SetEvent(queue->event))
+				goto out;
 		}
 	}
-
-	queue->array[queue->tail] = obj;
-	queue->tail = (queue->tail + 1) % queue->capacity;
-	queue->size++;
-	SetEvent(queue->event);
 out:
 
-	if (queue->synchronized)
-		LeaveCriticalSection(&queue->lock);
+	Queue_Unlock(queue);
 
 	return ret;
 }
@@ -193,24 +300,22 @@ out:
 
 void* Queue_Dequeue(wQueue* queue)
 {
-	void* obj = NULL;
+	void* obj = nullptr;
 
-	if (queue->synchronized)
-		EnterCriticalSection(&queue->lock);
+	Queue_Lock(queue);
 
 	if (queue->size > 0)
 	{
-		obj = queue->array[queue->head];
-		queue->array[queue->head] = NULL;
+		obj = uptr2void(queue->array[queue->head]);
+		queue->array[queue->head] = 0;
 		queue->head = (queue->head + 1) % queue->capacity;
 		queue->size--;
 	}
 
 	if (queue->size < 1)
-		ResetEvent(queue->event);
+		(void)ResetEvent(queue->event);
 
-	if (queue->synchronized)
-		LeaveCriticalSection(&queue->lock);
+	Queue_Unlock(queue);
 
 	return obj;
 }
@@ -221,18 +326,27 @@ void* Queue_Dequeue(wQueue* queue)
 
 void* Queue_Peek(wQueue* queue)
 {
-	void* obj = NULL;
-
-	if (queue->synchronized)
-		EnterCriticalSection(&queue->lock);
+	void* obj = nullptr;
+	Queue_Lock(queue);
 
 	if (queue->size > 0)
-		obj = queue->array[queue->head];
+		obj = uptr2void(queue->array[queue->head]);
 
-	if (queue->synchronized)
-		LeaveCriticalSection(&queue->lock);
+	Queue_Unlock(queue);
 
 	return obj;
+}
+
+void Queue_Discard(wQueue* queue)
+{
+	void* obj = nullptr;
+
+	Queue_Lock(queue);
+	obj = Queue_Dequeue(queue);
+
+	if (queue->object.fnObjectFree)
+		queue->object.fnObjectFree(obj);
+	Queue_Unlock(queue);
 }
 
 static BOOL default_queue_equals(const void* obj1, const void* obj2)
@@ -244,46 +358,43 @@ static BOOL default_queue_equals(const void* obj1, const void* obj2)
  * Construction, Destruction
  */
 
-wQueue* Queue_New(BOOL synchronized, int capacity, int growthFactor)
+wQueue* Queue_New(BOOL synchronized, SSIZE_T capacity, SSIZE_T growthFactor)
 {
-	wQueue* queue = NULL;
-	queue = (wQueue*)calloc(1, sizeof(wQueue));
+	wQueue* queue = (wQueue*)calloc(1, sizeof(wQueue));
 
 	if (!queue)
-		return NULL;
+		return nullptr;
 
-	queue->capacity = 32;
-	queue->growthFactor = 2;
 	queue->synchronized = synchronized;
 
-	if (capacity > 0)
-		queue->capacity = capacity;
-
+	queue->growthFactor = 2;
 	if (growthFactor > 0)
-		queue->growthFactor = growthFactor;
+		queue->growthFactor = (size_t)growthFactor;
 
-	queue->array = (void**)calloc(queue->capacity, sizeof(void*));
+	if (capacity <= 0)
+		capacity = 32;
+	if (!InitializeCriticalSectionAndSpinCount(&queue->lock, 4000))
+		goto fail;
+	queue->haveLock = TRUE;
+	if (!Queue_EnsureCapacity(queue, (size_t)capacity))
+		goto fail;
 
-	if (!queue->array)
-		goto out_free;
-
-	queue->event = CreateEvent(NULL, TRUE, FALSE, NULL);
+	queue->event = CreateEvent(nullptr, TRUE, FALSE, nullptr);
 
 	if (!queue->event)
-		goto out_free_array;
+		goto fail;
 
-	if (!InitializeCriticalSectionAndSpinCount(&queue->lock, 4000))
-		goto out_free_event;
-
-	queue->object.fnObjectEquals = default_queue_equals;
+	{
+		wObject* obj = Queue_Object(queue);
+		obj->fnObjectEquals = default_queue_equals;
+	}
 	return queue;
-out_free_event:
-	CloseHandle(queue->event);
-out_free_array:
-	free(queue->array);
-out_free:
-	free(queue);
-	return NULL;
+fail:
+	WINPR_PRAGMA_DIAG_PUSH
+	WINPR_PRAGMA_DIAG_IGNORED_MISMATCHED_DEALLOC
+	Queue_Free(queue);
+	WINPR_PRAGMA_DIAG_POP
+	return nullptr;
 }
 
 void Queue_Free(wQueue* queue)
@@ -291,9 +402,12 @@ void Queue_Free(wQueue* queue)
 	if (!queue)
 		return;
 
-	Queue_Clear(queue);
-	CloseHandle(queue->event);
-	DeleteCriticalSection(&queue->lock);
+	if (queue->haveLock)
+	{
+		Queue_Clear(queue);
+		DeleteCriticalSection(&queue->lock);
+	}
+	(void)CloseHandle(queue->event);
 	free(queue->array);
 	free(queue);
 }

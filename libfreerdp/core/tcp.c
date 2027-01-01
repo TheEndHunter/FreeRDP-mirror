@@ -1083,6 +1083,26 @@ static int freerdp_tcp_connect_multi(rdpContext* context, char** hostnames, cons
 	return (int)sockfd;
 }
 
+/* Linux VSOCK and Unix domain sockets also report SOCK_STREAM. */
+static BOOL tcp_is_local_transport(int sockfd)
+{
+#if defined(__linux__)
+	struct sockaddr_storage addr = WINPR_C_ARRAY_INIT;
+	socklen_t len = sizeof(addr);
+	if (getsockname(sockfd, (struct sockaddr*)&addr, &len) == 0)
+	{
+#ifdef AF_VSOCK
+		if (addr.ss_family == AF_VSOCK)
+			return TRUE;
+#endif
+		return addr.ss_family == AF_UNIX;
+	}
+#else
+	WINPR_UNUSED(sockfd);
+#endif
+	return FALSE;
+}
+
 BOOL freerdp_tcp_set_keep_alive_mode(const rdpSettings* settings, int sockfd)
 {
 	const BOOL keepalive = (freerdp_settings_get_bool(settings, FreeRDP_TcpKeepAlive));
@@ -1105,7 +1125,7 @@ BOOL freerdp_tcp_set_keep_alive_mode(const rdpSettings* settings, int sockfd)
 		WLog_WARN(TAG, "setsockopt() SOL_SOCKET, SO_KEEPALIVE");
 	}
 
-	if (!isTcp)
+	if (!isTcp || tcp_is_local_transport(sockfd))
 		return TRUE;
 
 #ifndef _WIN32
@@ -1695,6 +1715,9 @@ BOOL freerdp_tcp_set_nodelay(wLog* log, DWORD level, int sockfd)
 	}
 	else if (type == SOCK_STREAM)
 	{
+		if (tcp_is_local_transport(sockfd))
+			return TRUE;
+
 		int option_value = -1;
 		const socklen_t option_len = sizeof(option_value);
 		const int sr =

@@ -126,7 +126,7 @@ static BOOL test_mcs_headers(void)
 		          { 386, 130, TRUE, FALSE }, { 386, 387, TRUE, FALSE }, { 0, 1, FALSE, FALSE },
 		          { 1, 0, FALSE, FALSE } };
 	BYTE body[386] = WINPR_C_ARRAY_INIT;
-	BOOL ok = FALSE;
+	BOOL ok = TRUE;
 	freerdp* instance = new_client();
 	if (!instance)
 		return FALSE;
@@ -134,7 +134,10 @@ static BOOL test_mcs_headers(void)
 	for (size_t server = 0; server < 2; server++)
 	{
 		if (!freerdp_settings_set_bool(rdp->settings, FreeRDP_ServerMode, server != 0))
+		{
+			ok = FALSE;
 			goto fail;
+		}
 
 		for (size_t embedding = 0; embedding < 2; embedding++)
 		{
@@ -165,7 +168,6 @@ static BOOL test_mcs_headers(void)
 			}
 		}
 	}
-	ok = TRUE;
 fail:
 	free_client(instance);
 	return ok;

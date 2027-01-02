@@ -174,6 +174,10 @@ FREERDP_LOCAL BOOL rdp_read_capability_set(wLog* log, wStream* sub, UINT16 type,
                                            rdpSettings* settings, BOOL isServer);
 
 WINPR_ATTR_NODISCARD
+FREERDP_LOCAL BOOL rdp_write_input_capability_set(wLog* log, wStream* s,
+                                                const rdpSettings* settings);
+
+WINPR_ATTR_NODISCARD
 FREERDP_LOCAL const char* rdp_input_flag_string(UINT16 flags, char* buffer, size_t len);
 
 #endif /* FREERDP_LIB_CORE_CAPABILITIES_H */

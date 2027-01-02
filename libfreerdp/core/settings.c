@@ -1287,7 +1287,7 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 	    !freerdp_settings_set_string(settings, FreeRDP_ClientDir, client_dll) ||
 	    !freerdp_settings_get_string(settings, FreeRDP_ClientDir) ||
 	    !freerdp_settings_set_uint32(settings, FreeRDP_RemoteWndSupportLevel,
-	                                 WINDOW_LEVEL_SUPPORTED | WINDOW_LEVEL_SUPPORTED_EX) ||
+	                                 WINDOW_LEVEL_SUPPORTED_EX) ||
 	    !freerdp_settings_set_uint32(settings, FreeRDP_RemoteAppNumIconCaches, 3) ||
 	    !freerdp_settings_set_uint32(settings, FreeRDP_RemoteAppNumIconCacheEntries, 12) ||
 	    !freerdp_settings_set_uint32(settings, FreeRDP_VCChunkSize,

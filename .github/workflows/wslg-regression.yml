@@ -1,0 +1,44 @@
+name: WSLg protocol regression
+on:
+  pull_request:
+    branches: [working]
+  push:
+    branches: [working]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  protocol:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config libssl-dev libicu-dev \
+            libpam0g-dev libjpeg-dev libpng-dev libwebp-dev libusb-1.0-0-dev \
+            liburiparser-dev libxml2-dev uuid-dev zlib1g-dev libfuse3-dev
+      - name: Configure test build
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON -DBUILD_TESTING_INTERNAL=ON \
+            -DWITH_SERVER=ON -DWITH_SERVER_CHANNELS=ON -DCHANNEL_GFXREDIR=ON \
+            -DWITH_CLIENT=OFF -DWITH_CLIENT_COMMON=ON -DWITH_CLIENT_CHANNELS=ON \
+            -DWITH_X11=OFF -DWITH_WAYLAND=OFF -DWITH_SDL=OFF \
+            -DWITH_FFMPEG=OFF -DWITH_DSP_FFMPEG=OFF -DWITH_VIDEO_FFMPEG=OFF \
+            -DWITH_SWSCALE=OFF -DWITH_KRB5=OFF -DWITH_MANPAGES=OFF \
+            -DWITH_PULSE=OFF -DWITH_ALSA=OFF -DWITH_CUPS=OFF -DWITH_PCSC=OFF \
+            -DWITH_SYSTEMD=OFF -DWITH_PROXY=OFF -DWITH_SHADOW=OFF -DWITH_SAMPLE=OFF
+      - name: Compile regression tests
+        run: cmake --build build --target TestCore --parallel 2
+      - name: Run WSLg regression tests
+        run: |
+          ctest --test-dir build --output-on-failure --no-tests=error \
+            -R '^(TestWslgProtocol|TestSettings|TestMcs|TestRdpPacketLengths|TestTcp|TestTransportWriteFail|TestServerChannels|TestLicenseServer)$'

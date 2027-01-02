@@ -1,0 +1,5 @@
+set(MODULE_NAME TestGfxRedirServer)
+create_test_sourcelist(SRCS ${MODULE_NAME}.c TestGfxRedirValidation.c)
+add_executable(${MODULE_NAME} ${SRCS})
+add_test(NAME TestGfxRedirValidation COMMAND ${MODULE_NAME} TestGfxRedirValidation)
+set_target_properties(${MODULE_NAME} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")

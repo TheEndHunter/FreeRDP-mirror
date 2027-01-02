@@ -20,6 +20,7 @@
 #include <freerdp/config.h>
 
 #include "gfxredir_main.h"
+#include "gfxredir_validation.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -106,7 +107,7 @@ static UINT gfxredir_recv_present_buffer_ack_pdu(wStream* s, GfxRedirServerConte
 
 	WINPR_ASSERT(context);
 
-	if (!Stream_CheckAndLogRequiredLength(TAG, s, 16))
+	if (Stream_GetRemainingLength(s) != 16)
 		return ERROR_INVALID_DATA;
 
 	Stream_Read_UINT64(s, pdu.windowId);  /* windowId (8 bytes) */
@@ -334,6 +335,8 @@ static DWORD WINAPI gfxredir_server_thread_func(LPVOID arg)
 static wStream* gfxredir_server_single_packet_new(UINT32 cmdId, size_t length)
 {
 	GFXREDIR_HEADER header = WINPR_C_ARRAY_INIT;
+	if (length > UINT32_MAX - GFXREDIR_HEADER_SIZE)
+		return nullptr;
 	wStream* s = Stream_New(nullptr, GFXREDIR_HEADER_SIZE + length);
 
 	if (!s)
@@ -425,7 +428,10 @@ static UINT gfxredir_send_caps_confirm(GfxRedirServerContext* context,
 	WINPR_ASSERT(context);
 	WINPR_ASSERT(graphicsCapsConfirm);
 
-	if (graphicsCapsConfirm->length < GFXREDIR_CAPS_HEADER_SIZE)
+	if (graphicsCapsConfirm->length < GFXREDIR_CAPS_HEADER_SIZE ||
+	    graphicsCapsConfirm->length > UINT32_MAX - GFXREDIR_HEADER_SIZE ||
+	    (graphicsCapsConfirm->length > GFXREDIR_CAPS_HEADER_SIZE &&
+	     !graphicsCapsConfirm->capsData))
 	{
 		WLog_ERR(TAG, "length must be greater than header size, failed!");
 		return ERROR_INVALID_DATA;
@@ -469,7 +475,8 @@ static UINT gfxredir_send_open_pool(GfxRedirServerContext* context,
 		return ERROR_INTERNAL_ERROR;
 	}
 
-	if (openPool->sectionNameLength == 0 || openPool->sectionName == nullptr)
+	if (!gfxredir_valid_section_length(openPool->sectionNameLength) ||
+	    openPool->sectionName == nullptr || openPool->poolSize == 0)
 	{
 		WLog_ERR(TAG, "section name must be provided!");
 		return ERROR_INVALID_DATA;
@@ -483,7 +490,7 @@ static UINT gfxredir_send_open_pool(GfxRedirServerContext* context,
 	}
 
 	wStream* s = gfxredir_server_single_packet_new(GFXREDIR_CMDID_OPEN_POOL,
-	                                               20 + (openPool->sectionNameLength * 2));
+	                                               20ULL + (2ULL * openPool->sectionNameLength));
 
 	if (!s)
 	{
@@ -543,6 +550,14 @@ static UINT gfxredir_send_create_buffer(GfxRedirServerContext* context,
 		WLog_ERR(TAG, "create_buffer is called with invalid version!");
 		return ERROR_INTERNAL_ERROR;
 	}
+
+	/* Both defined pixel formats use four bytes per pixel. Check the last
+	 * accessible byte without overflowing the 64-bit pool-relative offset. */
+	if ((createBuffer->format != GFXREDIR_BUFFER_PIXEL_FORMAT_XRGB_8888 &&
+	     createBuffer->format != GFXREDIR_BUFFER_PIXEL_FORMAT_ARGB_8888) ||
+	    !gfxredir_valid_buffer_extent(createBuffer->offset, createBuffer->stride,
+	                                  createBuffer->width, createBuffer->height))
+		return ERROR_INVALID_DATA;
 
 	wStream* s = gfxredir_server_single_packet_new(GFXREDIR_CMDID_CREATE_BUFFER, 40);
 
@@ -610,11 +625,17 @@ static UINT gfxredir_send_present_buffer(GfxRedirServerContext* context,
 		return ERROR_INTERNAL_ERROR;
 	}
 
-	if (presentBuffer->numOpaqueRects > GFXREDIR_MAX_OPAQUE_RECTS)
+	if (presentBuffer->numOpaqueRects > GFXREDIR_MAX_OPAQUE_RECTS ||
+	    (presentBuffer->numOpaqueRects && !presentBuffer->opaqueRects))
 	{
 		WLog_ERR(TAG, "numOpaqueRects is larger than its limit!");
 		return ERROR_INVALID_DATA;
 	}
+
+	if (!presentBuffer->targetWidth || !presentBuffer->targetHeight ||
+	    (presentBuffer->orientation != 0 && presentBuffer->orientation != 90 &&
+	     presentBuffer->orientation != 180 && presentBuffer->orientation != 270))
+		return ERROR_INVALID_DATA;
 
 	const size_t length =
 	    64ULL + ((presentBuffer->numOpaqueRects ? presentBuffer->numOpaqueRects : 1) *

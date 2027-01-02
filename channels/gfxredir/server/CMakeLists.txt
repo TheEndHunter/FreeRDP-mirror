@@ -22,3 +22,7 @@ set(${MODULE_PREFIX}_SRCS gfxredir_main.c gfxredir_main.h)
 set(${MODULE_PREFIX}_LIBS freerdp gfxredir-common)
 
 add_channel_server_library(${MODULE_PREFIX} ${MODULE_NAME} ${CHANNEL_NAME} FALSE "DVCPluginEntry")
+
+if(BUILD_TESTING_INTERNAL)
+  add_subdirectory(test)
+endif()
